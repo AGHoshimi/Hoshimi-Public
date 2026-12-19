@@ -64,6 +64,93 @@ def classic_record(game: dict, result: int) -> dict:
 
 
 def classic_history(state: dict) -> dict:
-    """查询仅返回旧版PVP真实记录，不把PVE或新版排行结构写入p89协议。"""
-    return {'result':0,'record':deepcopy(state.get('classic_records',[])),
-        'medal_record':deepcopy(state.get('medal_records',[]))}
+    """登录和查询逐条筛选可编码的战绩，保留原顺序、零分局和中途获得的徽章。"""
+    def records(key: str) -> list:
+        rows = state.get(key) if isinstance(state, dict) else None
+        if not isinstance(rows, list):
+            return []
+        return [deepcopy(row) for row in rows if _valid_classic_record(row)]
+
+    return {'result': 0, 'record': records('classic_records'), 'medal_record': records('medal_records')}
+
+
+def _classic_uint(value) -> bool:
+    """棋盘编号按协议的无符号 32 位整数读取，拒绝布尔值和文本。"""
+    return type(value) is int and 0 <= value < 2**32
+
+
+def _classic_values(rows: list) -> bool:
+    """校验棋盘属性、计分和增益参数共用的 chess_kv，保留有符号值和战斗编号。"""
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() - {'key', 'value', 'value2'}:
+            return False
+        if not _classic_uint(row.get('key')) or type(row.get('value')) is not int or not -2**31 <= row['value'] < 2**31:
+            return False
+        extra = row.get('value2', 0)
+        if type(extra) is not int or not -2**63 <= extra < 2**63:
+            return False
+    return True
+
+
+def _classic_piece(piece: dict) -> bool:
+    """只接收可按原始棋子和增益描述编码的记录，缺失的可选列表按空列表处理。"""
+    ids = ('unique_id', 'chess_id', 'index')
+    if not isinstance(piece, dict) or piece.keys() - {*ids, 'chess_attr_list', 'buff_list'}:
+        return False
+    if not all(_classic_uint(piece.get(k)) for k in ids) or not _classic_values(piece.get('chess_attr_list', [])):
+        return False
+    buffs = piece.get('buff_list', [])
+    if not isinstance(buffs, list):
+        return False
+    optional = ('owner_type', 'source_type', 'source_uid', 'source_cfg_id')
+    for buff in buffs:
+        if not isinstance(buff, dict) or buff.keys() - {'unique_id', 'buff_id', *optional, 'other_param'}:
+            return False
+        if not _classic_uint(buff.get('unique_id')) or not _classic_uint(buff.get('buff_id')):
+            return False
+        if not all(_classic_uint(buff.get(k, 0)) for k in optional) or not _classic_values(buff.get('other_param', [])):
+            return False
+    return True
+
+
+def _valid_classic_record(record: dict) -> bool:
+    """按 p89 的字段类型检查对局，历史记录允许省略空列表。"""
+    required = ('time', 'result', 'point')
+    if not isinstance(record, dict) or record.keys() - {*required, 'auto_chessboard_info', 'point_detail', 'medal_ids'}:
+        return False
+    if not all(_classic_uint(record.get(key)) for key in required):
+        return False
+    board = record.get('auto_chessboard_info')
+    if not isinstance(board, dict) or board.keys() - {'base_info_list', 'chess_list'}:
+        return False
+    if not _classic_values(board.get('base_info_list', [])) or not _classic_values(record.get('point_detail', [])):
+        return False
+    pieces = board.get('chess_list', [])
+    medals = record.get('medal_ids', [])
+    return (isinstance(pieces, list) and all(_classic_piece(piece) for piece in pieces)
+            and isinstance(medals, list) and all(_classic_uint(medal) for medal in medals))
+
+
+def classic_best_record(account: dict) -> dict | None:
+    """榜单和阵容共用已结算的最高分单局，同分保留先写入的完整记录。"""
+    resident = account.get('resident')
+    state = resident.get('autochess') if isinstance(resident, dict) else None
+    records = state.get('classic_records') if isinstance(state, dict) else None
+    if not isinstance(records, list):
+        return None
+    best = None
+    score = 0
+    for record in records:
+        if not isinstance(record, dict) or type(record.get('point')) is not int:
+            continue
+        if record['point'] <= score or record.get('result') not in (4, 5) or not _valid_classic_record(record):
+            continue
+        board = record['auto_chessboard_info']
+        if not record['time'] or not board.get('base_info_list') or 'chess_list' not in board:
+            continue
+        if sum(row['value'] for row in record.get('point_detail', [])) != record['point']:
+            continue
+        score, best = record['point'], record
+    return best

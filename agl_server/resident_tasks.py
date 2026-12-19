@@ -24,7 +24,8 @@ def update_board_tasks(user: dict) -> None:
 
 
 def update_resident_tasks(user: dict) -> None:
-    """从已保存的常驻成绩和通关记录恢复任务，不预发未完成任务。"""
+    """按常驻成绩、经营关卡和小游戏记录恢复任务，组合任务只累计已领取的子任务。"""
+    from .combine_game import combine_game_facts
     from .gameplay_data import client_catalog
     from .resident_data import resident_state
     from .currency_data import build_currency_balances
@@ -33,11 +34,32 @@ def update_resident_tasks(user: dict) -> None:
     tasks = user.setdefault('tasks', {})
     relevant = set()
     balances = build_currency_balances(user)
+    combine = None
     for cfg in client_catalog()['tasks']:
         kind, params, value = cfg['condition'], cfg['additional_parameter'], None
         if kind == 300:
             if params:
                 value = balances.get(params[0], user.get('materials', {}).get(str(params[0]), 0))
+        elif kind == 2101:
+            score = user.get('snowball', {}).get('scores', {}).get(str(params[0]), 0)
+            value = int(score >= params[2])
+        elif kind in (2301, 2302, 2303):
+            if combine is None:
+                combine = combine_game_facts(user)
+            days, completed, best = combine
+            if kind == 2301:
+                value = days
+            elif kind == 2302:
+                value = completed
+            else:
+                value = int(completed and best >= params[0])
+        elif kind in (320001, 320002):
+            miner = user.get('gold_miner', {})
+            if kind == 320001:
+                totals = miner.get('catches', {})
+                value = sum(totals.get(str(item), 0) for item in params)
+            else:
+                value = sum(star > 0 for star in miner.get('stars', {}).values())
         elif kind == 329001:
             value = int(any(r['id'] == params[0] and r['times'] > 0 for r in state['skuld']['mission_list']))
         elif kind == 392001:

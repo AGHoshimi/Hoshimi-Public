@@ -1,12 +1,16 @@
 """常驻音游、弹珠、料理、机装与赛车的结果及奖励。"""
 
+import time
+
+from .activity_data import build_available_activities
 from .battle_rewards import grant_rewards
 from .currency_data import build_currency_balances
 from .gameplay_protocol import read_client_data
 from .resident_catalog import append_unique, resident_config
-from .resident_data import resident_state
+from .resident_points import point_reward_history, point_reward_index
 
-MINIGAME_COMMANDS = {24052, 24054, 12120, 60054, 61048, 61050, 84332, 84334,
+BOARD_REWARD_PHASES = {280004, 280005, 280006}
+MINIGAME_COMMANDS = {24052, 24054, 12120, 60054, 61048, 61050, 84332, 84334, 85102,
                      89002, 89004, 89006, 89008, 89402, 89404, 89702, 89704, 89706, 89708}
 
 
@@ -29,9 +33,86 @@ def pub_level_complete(pub: dict, level: int) -> bool:
     return complete(pub, level)
 
 
-def minigame_request(user: dict, command: int, request: dict) -> dict:
-    """校验关卡、前置和领取状态后保存本地玩法结果。"""
-    state = resident_state(user)
+def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: bool) -> list[dict]:
+    """整批核验排期与积分，培养活动使用当期专属货币，词缀使用子关总分。"""
+    from .cultivate_hero import cultivate_coin
+    from .spring_blessing import PREHEAT, WELFARE, spring_blessing_score
+    from .capture_game import CAPTURE_REWARDS, capture_scores
+    from .cowboy import cowboy_score
+    from .affix_select import affix_select_catalog, affix_select_points
+    from .resident_combat import tactical_stage_count
+    from .spring_games import paper_cut_score
+    history, valid = point_reward_history(state['point_rewards'])
+    if not valid:
+        raise ValueError('积分领奖记录无效')
+    if not ids or len(ids) != len(set(ids)) or set(ids).intersection(history):
+        raise ValueError('积分领奖列表为空、重复或已领取')
+    balances = build_currency_balances(user)
+    index = point_reward_index()
+    tactical = None
+    open_phases = None
+    open_affix = None
+    captures = None
+    pairs = []
+    for item in ids:
+        cfg = index.get(item)
+        if cfg is None:
+            raise ValueError('积分奖励编号不存在')
+        activity = cfg['activity_id']
+        if activity == 71271:
+            raise ValueError('渔获积分奖励需通过专属活动领取')
+        if activity == 111781:
+            raise ValueError('灯谜奖励由答题结算自动发放')
+        if activity in (242791, 312791):
+            raise ValueError('弹珠目标材料由关卡结算自动发放')
+        if activity in BOARD_REWARD_PHASES:
+            if open_phases is None:
+                open_phases = {row['activity_id'] for row in build_available_activities() if row['state'] == 1}
+            if activity not in open_phases:
+                raise ValueError('棋盘探索阶段尚未开放')
+        elif board_only:
+            raise ValueError('奖励不属于棋盘探索')
+        if cfg['need_item_id']:
+            score = balances.get(cfg['need_item_id'], 0)
+        elif activity in (PREHEAT, WELFARE):
+            score = spring_blessing_score(user, activity, item, history)
+        elif activity in CAPTURE_REWARDS:
+            if captures is None:
+                captures = capture_scores(user)
+            if activity not in captures:
+                raise ValueError('拍照奖励未开放')
+            score = captures[activity]
+        elif activity == 323801:
+            if tactical is None:
+                tactical = tactical_stage_count(state)
+            score = tactical
+        elif coin := cultivate_coin(activity):
+            score = balances.get(coin, 0)
+        elif str(activity) in affix_select_catalog()['parents']:
+            if open_affix is None:
+                now = int(time.time())
+                open_affix = {row['activity_id'] for row in build_available_activities()
+                              if row.get('state', 1) == 1 and row.get('start_time', 0) <= now
+                              < row.get('stop_time', now + 1)}
+            if activity not in open_affix:
+                raise ValueError('词缀主活动未开放')
+            score = affix_select_points(user, activity)
+        else:
+            score = cowboy_score(user, activity)
+            if score is None:
+                score = paper_cut_score(user, activity)
+            if score is None:
+                score = state['scores'].get(str(cfg['system_key']), 0)
+        if score < cfg['need']:
+            raise ValueError('积分不足')
+        pairs.extend(cfg['reward_item_list'])
+    items = reward_pairs(user, pairs)
+    history.extend(ids)
+    return items
+
+
+def minigame_request(user: dict, state: dict, command: int, request: dict) -> dict:
+    """复用路由已恢复的常驻状态，校验关卡、前置和领取记录。"""
     response = {'result': 0}
     if command == 24052:
         require_activity(request, 321201)
@@ -52,22 +133,9 @@ def minigame_request(user: dict, command: int, request: dict) -> dict:
         validate_train_momotalk(user, request['momotalk'])
         append_unique(state['momotalk'], request['momotalk'])
     elif command == 60054:
-        ids = request['point_reward_id_list']
-        if not ids or len(ids) != len(set(ids)):
-            raise ValueError('领奖列表为空或重复')
-        pairs = []
-        balances = build_currency_balances(user)
-        for item in ids:
-            cfg = resident_config('ActivityPointRewardCfg', item)
-            from .resident_combat import combat_point_data
-            score = (balances.get(cfg['need_item_id'], 0) if cfg['need_item_id'] else
-                     combat_point_data(user, 323801)['point'] if cfg['activity_id'] == 323801 else
-                     state['scores'].get(str(cfg['system_key']), 0))
-            if item in state['point_rewards'] or score < cfg['need']:
-                raise ValueError('积分不足或奖励已领取')
-            pairs.extend(cfg['reward_item_list'])
-        response['reward_list'] = reward_pairs(user, pairs)
-        state['point_rewards'].extend(ids)
+        response['reward_list'] = claim_point_rewards(user, state, request.get('point_reward_id_list', []), board_only=False)
+    elif command == 85102:
+        response['item_list'] = claim_point_rewards(user, state, request.get('reward_id_list', []), board_only=True)
     elif command == 61048:
         from .resident_music import complete_music
         return complete_music(user, request)

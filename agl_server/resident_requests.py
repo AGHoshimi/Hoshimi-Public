@@ -9,13 +9,13 @@ from .resident_rogue import ROGUE_COMMANDS, rogue_request, rogue_data
 from .resident_world import WORLD_COMMANDS, world_request
 from .resident_board import BOARD_COMMANDS, board_request
 from .resident_autochess import AUTOCHESS_COMMANDS, auto_request
-from .resident_card import CARD_COMMANDS, card_request
+from .resident_card import CARD_COMMANDS
 from .resident_sidegames import SIDE_COMMANDS, side_request
 from .resident_match import ONLINE_COMMANDS
 from .resident_hodur import HODUR_COMMANDS, hodur_request
 
 RESIDENT_COMMANDS = ROGUE_COMMANDS | MINIGAME_COMMANDS | WORLD_COMMANDS | BOARD_COMMANDS | AUTOCHESS_COMMANDS | CARD_COMMANDS | SIDE_COMMANDS | ONLINE_COMMANDS | {79602, 89422, 89424, 89426,
-    90072, 90080, 89206, 12100, 85106, 28834}
+    90080, 89206, 89208, 12100, 85106, 28834, 83402, 83404}
 
 
 def resident_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
@@ -23,12 +23,16 @@ def resident_request(user: dict, command: int, request: dict) -> tuple[dict, lis
     if command in (69004, 69006):
         from .resident_hodur_rank import hodur_rank_request
         return hodur_rank_request(user, command, request), []
+    if command == 89206:
+        from .resident_autochess_pvp import classic_history
+        return classic_history(user.get('resident', {}).get('autochess', {})), []
+    if command == 89208:
+        from .resident_hodur_rank import classic_rank_team
+        return classic_rank_team(user, request), []
     if command in BOARD_COMMANDS:
         return board_request(user, command, request)
     if command in AUTOCHESS_COMMANDS:
         return auto_request(user, command, request)
-    if command in CARD_COMMANDS:
-        return card_request(user, command, request)
     if command in SIDE_COMMANDS:
         return side_request(user, command, request)
     if command in WORLD_COMMANDS:
@@ -44,7 +48,10 @@ def resident_request(user: dict, command: int, request: dict) -> tuple[dict, lis
     result = {'result': 0}
     commands = set()
     if command in MINIGAME_COMMANDS:
-        result = minigame_request(user, command, request)
+        result = minigame_request(user, state, command, request)
+        if command == 85102:
+            claimed = state['point_rewards']
+            return result, [(60107, {'reward_info_list': claimed}), (85101, {'reward_list': claimed})]
         commands = {24052: {24051}, 24054: {24051}, 12120: {12119},
             60054: {60107, 85101, 24051, 60201}, 61048: {61047}, 61050: {60107, 85101},
             84332: {84331}, 84334: {84331}, 89002: set(), 89004: set(),
@@ -58,13 +65,8 @@ def resident_request(user: dict, command: int, request: dict) -> tuple[dict, lis
             if cfg['activity_id'] != request['activity_id']:
                 raise ValueError('地图不属于当前活动')
             rows[str(row['stage_id'])] = deepcopy(row)
-    elif command == 90072:
-        result['user_wish_list'] = []
-    elif command in (90080, 89206):
+    elif command == 90080:
         # 没有参与过对局的账号应返回空记录，而不是内部错误。
-        if command==89206:
-            from .resident_autochess_pvp import classic_history
-            return classic_history(state['autochess']),[]
         result['record_list']=state['autochess'].get('records',[])
     elif command == 12100:
         if not request['language'] or len(request['language']) > 32:

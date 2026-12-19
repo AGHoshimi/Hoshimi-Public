@@ -1,14 +1,28 @@
 """战术与列车的前置、明确标注的本地评分和活动领奖数据。"""
 
+from copy import deepcopy
 from functools import lru_cache
 
 from .currency_data import build_currency_balances
 from .gameplay_protocol import read_client_data
 from .resident_catalog import resident_config, resident_rows
 from .resident_data import resident_state
+from .resident_points import activity_point_claims
 
 TACTICAL_TASK_RECORDS = {340004: 93, 340005: 94, 340006: 95,
                         340007: 96, 340008: 97, 340009: 98}
+
+
+def combat_progress(user: dict, command: int) -> dict:
+    """在独立战绩副本上沿用登录的旧档转换，查询不写回成绩或初始化其他玩法。"""
+    saved = user.get('resident', {})
+    key = 'osiris' if command == 68170 else 'ash'
+    result = deepcopy(saved.get(key, {}))
+    result.setdefault('pass_stages', [])
+    state = {'ash': {'pass_stages': []}, 'osiris_score_rule': saved.get('osiris_score_rule', 0)}
+    state[key] = result
+    initialize_combat_state(state)
+    return result
 
 
 def initialize_combat_state(state: dict) -> None:
@@ -110,14 +124,17 @@ def combat_score(kind: int, seconds: int, info: dict) -> int:
     return 0
 
 
-def combat_point_data(user: dict, activity: int) -> dict:
-    """恢复60201的战术研习完成数、列车成长值与对应已领取奖励。"""
-    state = resident_state(user)
-    if activity == 323801:
-        normal = {r['stage_id'] for r in resident_rows('ActivityGeneralityStageCfg') if not r['rank_activity']}
-        point = sum(r['stage_id'] in normal for r in state['osiris']['pass_stages'])
-    else:
-        point = build_currency_balances(user).get(79, 0)
-    rewards = {r['id'] for r in resident_rows('ActivityPointRewardCfg') if r['activity_id'] == activity}
+def tactical_stage_count(state: dict) -> int:
+    """旧档中重复的战术研习普通关卡只计一次。"""
+    passed = {r['stage_id'] for r in state['osiris']['pass_stages']}
+    if not passed:
+        return 0
+    normal = {r['stage_id'] for r in resident_rows('ActivityGeneralityStageCfg') if not r['rank_activity']}
+    return len(passed & normal)
+
+
+def combat_point_data(state: dict, activity: int, balances: dict, history: list[int]) -> dict:
+    """复用战绩和当前余额，按活动投影 60201 的积分和领取记录。"""
+    point = tactical_stage_count(state) if activity == 323801 else balances.get(79, 0)
     return {'activity_id': activity, 'point': point,
-            'reward_list': [i for i in state['point_rewards'] if i in rewards]}
+            'reward_list': activity_point_claims(history, activity)}

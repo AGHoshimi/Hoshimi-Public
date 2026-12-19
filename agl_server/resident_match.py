@@ -213,6 +213,20 @@ def _recover(session: object, user: dict) -> Match | None:
     return match
 
 
+def sync_card_progress(user: dict, sessions) -> None:
+    """同步联机和同账号会话中的卡册与卡包，防止断开或结算时写回旧余额。"""
+    uid = user['uid']
+    with _LOCK:
+        targets = [s.user_data for s in sessions if s.user_id == uid and s.user_data]
+        targets.extend(m.users[uid] for m in _MATCHES.values() if uid in m.users)
+        for target in targets:
+            if target is user:
+                continue
+            target.setdefault('resident', {})['autochess_cards'] = deepcopy(user['resident']['autochess_cards'])
+            if '82' in user.get('currencies', {}):
+                target.setdefault('currencies', {})['82'] = user['currencies']['82']
+
+
 def online_login_pushes(user: dict) -> list[tuple[int, dict]]:
     """登录时提示存在可恢复的联机对局。"""
     return [(90007, {'can_reload': True})] if _state(user)['state'] else []

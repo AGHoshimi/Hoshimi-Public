@@ -5,7 +5,7 @@ import time
 
 from .resident_catalog import resident_config, resident_rows
 from .resident_autochess_round import (repair_round_state, player_base, shop_attributes,
-    chess_stat, launch_round, round_messages, confirm_round, battle_enemy, chess_setting)
+    chess_stat, launch_round, round_messages, confirm_round, grant_stage_clear, battle_enemy, chess_setting)
 from .resident_autochess_prepare import buy_all_chess, retry_failed_round, purchase_chess, merge_chess
 from .resident_autochess_upgrade import choose_manager_upgrade
 from .resident_autochess_buffs import sync_chess_buffs
@@ -14,7 +14,7 @@ from .resident_autochess_props import purchase_prop
 from .resident_autochess_scene import initialize_scene
 
 AUTOCHESS_COMMANDS = {89102, 89104, 89108, 89116, 89118, 89120, 89122, 89126,
-    89128, 89130, 89134, 89138, 89140, 89142, 89144, 89146, 89148}
+    89128, 89130, 89134, 89138, 89140, 89142, 89144, 89146, 89148, 89212}
 
 
 def prepare_max_body(game: dict) -> int:
@@ -251,6 +251,15 @@ def auto_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
     """实现自走棋全部客户端操作，校验资源与重复请求并保存每一步。"""
     state = auto_state(user)
     game_type = request.get('game_type', 0)
+    if command == 89212:
+        stage_id = chess_setting('auto_chess_2_tutorial_stage_id')
+        if request['stage_id'] != stage_id:
+            raise ValueError('只能跳过决斗王教学关')
+        game = state['games'].get('0')
+        if game and game['stage_id'] == stage_id and game['state'] != 0:
+            raise ValueError('请先结束当前教学对局')
+        grant_stage_clear(user, state, resident_config('AutoChessStageCfg', stage_id))
+        return {'result': 0}, [(89201, stage_data(state))]
     if command == 89116:
         if game_type not in (0, 1, 2, 3):
             raise ValueError('决斗王游戏模式无效')

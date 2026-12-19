@@ -73,7 +73,9 @@ def race_request(user: dict, command: int, request: dict) -> dict:
         if request['result'] not in (0, 1):
             raise ValueError('赛车结算结果无效')
         if request['result'] == 0:
+            from .regression import advance_regression_tasks
             append_unique(race['mission_list'], cfg['id'])
+            advance_regression_tasks(user, 423001, 1, cfg['id'])
         kills = request.get('kill_num', 0)
         if kills:
             row = next(r for r in race['tank_info'] if r['tank_id'] == race['tank_id'])

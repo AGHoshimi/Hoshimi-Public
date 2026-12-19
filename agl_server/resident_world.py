@@ -1,8 +1,11 @@
-"""刺桐箱庭主支线任务、脚本参数与战斗条件的持久化。"""
+"""刺桐箱庭与春节红包、饭堂前置任务的脚本参数和进度持久化。"""
 
+import calendar
 from copy import deepcopy
 from functools import lru_cache
+import time
 
+from .activity_data import build_available_activities
 from .battle_rewards import grant_rewards, drop_config, roll_drops
 from .resident_catalog import resident_rows, resident_config, append_unique
 
@@ -10,11 +13,22 @@ WORLD_COMMANDS = {28820, 28822, 28830, 28832}
 WORLD_ACTIVITY = 323641
 
 
-@lru_cache(maxsize=1)
 def world_catalog() -> tuple[dict, dict]:
-    """只选取当前常驻地图所属任务，不把客户端测试任务下发给玩家。"""
+    """春节箱庭开放时才加载通往祈福树的主线，关闭时保留旧档。"""
+    now = int(time.time())
+    spring = any(row['activity_id'] == 313641 and row.get('template') == 364
+                 and row.get('state') == 1 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)
+                 for row in build_available_activities())
+    return _world_catalog(spring)
+
+
+@lru_cache(maxsize=2)
+def _world_catalog(spring: bool) -> tuple[dict, dict]:
+    """按活动范围缓存刺桐及春节红包、饭堂需要的任务。"""
     mains = {c['main_task_id']: c for c in resident_rows('SandplayTaskMainCfg')
-             if c['activity_id'] == WORLD_ACTIVITY}
+             if c['activity_id'] == WORLD_ACTIVITY or
+             (spring and c['activity_id'] == 313641 and
+              (10101 <= c['main_task_id'] <= 10107 or c['main_task_id'] == 10116))}
     tasks = {c['task_id']: c for c in resident_rows('SandplayTaskCfg') if c['main_task_id'] in mains}
     return mains, tasks
 
@@ -35,7 +49,7 @@ def world_condition(state: dict, condition_id: int) -> bool:
 
 
 def world_refresh(user: dict) -> dict:
-    """根据主支线前置开放任务和子任务，保留已完成与领奖事实。"""
+    """根据前置开放任务，饭堂按已完成的不同菜肴和春节时间条件更新。"""
     state = world_state(user)
     mains, tasks = world_catalog()
     for main_id, cfg in mains.items():
@@ -55,6 +69,15 @@ def world_refresh(user: dict) -> dict:
                                          else any(i in finished for i in previous))
             if unlocked and not any(r['id'] == task_id for r in main['task_list']):
                 main['task_list'].append({'id': task_id, 'progress': 0, 'status': 0})
+            if unlocked and task_id in (10106001, 10107001):
+                row = next(entry for entry in main['task_list'] if entry['id'] == task_id)
+                if task['condition'] == 310103:
+                    from .auto_cook import completed_dishes
+                    progress = completed_dishes(user)
+                else:
+                    unlock = calendar.timegm(task['additional_parameter']) - 8 * 3600
+                    progress = int(time.time() >= unlock)
+                row['progress'] = max(row['progress'], min(progress, task['need']))
     return state
 
 
@@ -87,7 +110,7 @@ def world_sea_data(user: dict) -> dict:
 
 
 def world_battle_complete(user: dict, kind: int, stage: int) -> list:
-    """实际船战或箱庭战斗获胜后更新对应条件，失败不增加进度。"""
+    """只更新本期目录中的船战或箱庭战斗条件，保留已关闭活动的进度。"""
     condition = {84: 330001, 85: 330002}.get(kind)
     if condition is None:
         return []
@@ -102,14 +125,14 @@ def world_battle_complete(user: dict, kind: int, stage: int) -> list:
         if main['status'] != 3:
             continue
         for row in main['task_list']:
-            cfg = tasks[row['id']]
-            if row['status'] == 0 and cfg['condition'] == condition and stage in cfg['additional_parameter']:
+            cfg = tasks.get(row['id'])
+            if cfg and row['status'] == 0 and cfg['condition'] == condition and stage in cfg['additional_parameter']:
                 row['progress'] = min(cfg['need'], row['progress'] + 1)
     return rewards
 
 
 def world_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
-    """实现箱庭参数同步、子任务提交、主任务领奖及接取的原子操作。"""
+    """仅允许当前目录中的任务同步参数、提交、领奖或接取。"""
     state = world_refresh(user)
     mains, _ = world_catalog()
     response = {'result': 0}
@@ -158,9 +181,13 @@ def world_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
         response['reward_list'] = rewards
     elif command == 28830:
         main = state['quests'].get(str(request['quest_id']))
-        if main is None or main['status'] not in (2, 3):
+        if request['quest_id'] not in mains or main is None or main['status'] not in (2, 3):
             raise ValueError('箱庭主任务不能接取')
         main['status'] = 3
     else:
         raise ValueError('未知箱庭任务请求')
-    return response, [(28803, world_data(user)), (86035, world_sea_data(user))]
+    pushes = [(28803, world_data(user)), (86035, world_sea_data(user))]
+    if command == 28820 and set(request['quest_id_list']).intersection((10105, 10106, 10107)):
+        from .auto_cook import auto_cook_pushes
+        pushes.extend(auto_cook_pushes(user, build_available_activities()))
+    return response, pushes

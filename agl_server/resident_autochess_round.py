@@ -154,6 +154,19 @@ def round_messages(game: dict, historical: bool = False) -> list:
         'battle_info': {'group_id': 1, 'action_list': deepcopy(round_data['actions'])}})]
 
 
+def grant_stage_clear(user: dict, state: dict, cfg: dict) -> None:
+    """教学跳过和正常通关使用同一条首通记录，奖励只发放一次。"""
+    stages = state.setdefault('stage_list', [])
+    if any(row['id'] == cfg['id'] for row in stages):
+        return
+    stages.append({'id': cfg['id'], 'time': int(time.time())})
+    for saved_game in state['games'].values():
+        saved_game['cleared_stages'] = [row['id'] for row in stages]
+    if cfg['drop_item']:
+        item_id, amount = cfg['drop_item'][:2]
+        grant_rewards(user, [{'id': item_id, 'num': amount}])
+
+
 def confirm_round(user: dict, state: dict, game: dict) -> list:
     """确认当前战报后推进一轮；终局首通、奖励和历史只保存一次。"""
     pending = game.get('pending_round')
@@ -196,13 +209,7 @@ def confirm_round(user: dict, state: dict, game: dict) -> list:
     if pending['state'] in (4, 5):
         cfg = resident_config('AutoChessStageCfg', game['stage_id'])
         if pending['state'] == 4 and game['game_type'] == 0:
-            stages = state.setdefault('stage_list', [])
-            if not any(r['id'] == cfg['id'] for r in stages):
-                stages.append({'id': cfg['id'], 'time': int(time.time())})
-                for saved_game in state['games'].values():
-                    saved_game['cleared_stages'] = [r['id'] for r in stages]
-                if cfg['drop_item']:
-                    grant_rewards(user, [{'id': cfg['drop_item'][0], 'num': cfg['drop_item'][1]}])
+            grant_stage_clear(user, state, cfg)
         state['records'].append({'time': int(time.time()), 'auto_chessboard_info': {
             'base_info_list': player_base(game), 'chess_list': deepcopy(game['chess_list']), 'card_ids': []},
             'rank': 1 if pending['state'] == 4 else 2, 'rank_score': 0, 'new_rank_score': 0,
