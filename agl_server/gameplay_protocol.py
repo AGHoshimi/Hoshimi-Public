@@ -57,7 +57,7 @@ def read_client_data(expression: str):
 
 
 def encode_message(command: int, values: dict, direction: str = 'sc') -> bytes:
-    """按真实描述递归赋值并编码，测试请求同样使用客户端 CS 描述。"""
+    """按描述递归编码，缺失的必填 uint64 使用数值零，避免把文本默认值交给编码器。"""
     if direction not in ('cs', 'sc'):
         raise ValueError('协议方向必须为 cs 或 sc')
     return get_bridge().run_lua_expr(f'''(function()
@@ -80,6 +80,7 @@ def encode_message(command: int, values: dict, direction: str = 'sc') -> bytes:
                 elseif value ~= nil then message[name] = value
                 elseif field.label == 2 then
                     if field.type == 8 then message[name] = false
+                    elseif field.type == 4 and field.default_value == '0' then message[name] = 0
                     elseif field.type == 9 or field.type == 12 then message[name] = ''
                     else message[name] = field.default_value or 0 end
                 end

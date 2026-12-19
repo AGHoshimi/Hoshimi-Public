@@ -5,12 +5,13 @@ import time
 
 from .activity_data import build_available_activities
 from .gameplay_protocol import encode_message, read_client_data, lua_value
-from .challenge_data import challenge_pushes
+from .challenge_data import challenge_pushes, core_data, mythic_pushes
 from .reserve_data import reserve_data
 from .battle_progress import stage_progress, hero_teaching
 from .daily_progress import daily_pushes
 from .mult_heart_demon import mult_heart_demon_pushes
 from .passport_progress import passport_rewards
+from .regression import active_regression, regression_tasks
 
 
 @lru_cache(maxsize=1)
@@ -80,7 +81,7 @@ def story_phase(user: dict) -> int:
 
 
 def task_data(user: dict) -> dict:
-    """下发有效任务及真实存档进度，剧情任务只给当前章节并随领取推进。"""
+    """按同一时刻筛选排期、剧情阶段和存档有效期，供任务列表、进度及领奖共用。"""
     if 'resident_rogue' in user:
         from .resident_tasks import update_rogue_tasks
         update_rogue_tasks(user)
@@ -99,6 +100,7 @@ def task_data(user: dict) -> dict:
         from .mult_heart_demon import update_demon_tasks
         update_demon_tasks(user)
     saved = user.get("tasks", {})
+    now = int(time.time())
     phase = story_phase(user)
     tasks = []
     activities = {cfg['activity_id'] for cfg in build_available_activities() if cfg['state'] == 1}
@@ -108,9 +110,20 @@ def task_data(user: dict) -> dict:
         if cfg["type"] == 3 and cfg["phase"] != phase:
             continue
         entry = saved.get(str(cfg["id"]), {})
+        expires = int(entry.get("expired_timestamp", 0))
+        if 0 < expires <= now:
+            continue
         tasks.append({"id": cfg["id"], "progress": entry.get("progress", 0),
-                      "complete_flag": entry.get("complete_flag", 0)})
-    return {"send_type": 0, "newbie_phase": 1, "assignment_phase": phase, "assignment_list": tasks}
+                      "complete_flag": entry.get("complete_flag", 0), "expired_timestamp": expires})
+    regression = active_regression(user, now)
+    if regression:
+        for cfg in regression_tasks(regression['return_vs_id']):
+            entry = saved.get(str(cfg['id']), {})
+            tasks.append({'id': cfg['id'], 'progress': entry.get('progress', 0),
+                          'complete_flag': entry.get('complete_flag', 0),
+                          'expired_timestamp': regression['end_timestamps']})
+    return {"send_type": 0, "newbie_phase": user.get("newbie_phase", 1),
+            "assignment_phase": phase, "assignment_list": tasks}
 
 
 def task_points(user: dict) -> dict:
@@ -176,7 +189,7 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
 
 
 def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
-    """同步玩法进度；深阱同时恢复首领阶段及已提交的队伍占用。"""
+    """同步对应玩法的队伍锁、角色强化通关、成绩、收藏及领奖历史。"""
     from .battle_progress import story_progress
     from .equip_exploration import exploration_pushes
     from .hero_oath import assignment_pushes
@@ -200,6 +213,39 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
     if stage_type in (1, 601):
         from .chapter_maps import chapter_map_pushes
         data = [(24009, story_progress(user))] + [(c, v) for c, v in chapter_map_pushes(user) if c in (24029, 24061)]
+    elif stage_type == 18:
+        from .demon_challenge import demon_challenge_pushes
+        data = demon_challenge_pushes(user, build_available_activities())
+    elif stage_type == 22:
+        from .slayer import slayer_pushes
+        data = slayer_pushes(user, build_available_activities())
+    elif stage_type == 23:
+        from .first_pass import first_pass_pushes
+        data = first_pass_pushes(user, build_available_activities())
+    elif stage_type == 60:
+        from .destroy_box import destroy_box_pushes
+        data = destroy_box_pushes(user, build_available_activities())
+    elif stage_type == 68:
+        from .hero_enhance import hero_enhance_pushes
+        data = hero_enhance_pushes(user, build_available_activities())
+    elif stage_type in (28, 29):
+        from .summer_missions import summer_mission_pushes
+        data = summer_mission_pushes(user, build_available_activities(), stage_type)
+    elif stage_type == 39:
+        from .survive_solo import survive_solo_pushes
+        data = survive_solo_pushes(user, build_available_activities())
+    elif stage_type == 24:
+        from .parkour import parkour_pushes
+        data = parkour_pushes(user, build_available_activities())
+    elif stage_type == 27:
+        from .solo_challenge import solo_challenge_pushes
+        data = solo_challenge_pushes(user, build_available_activities())
+    elif stage_type == 1009:
+        from .affix_select import advance_monster_pushes
+        data = advance_monster_pushes(user, build_available_activities())
+    elif stage_type in (19, 45):
+        from .affix_select import affix_select_pushes
+        data = affix_select_pushes(user, build_available_activities(), stage_type)
     elif stage_type == 82:
         data = [(75025, {'score': user.get('mult_heart_demon_score', 0)})]
     elif stage_type == 93:
@@ -208,6 +254,11 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
     elif stage_type == 53:
         from .challenge_data import seizure_data
         data = [(35011, seizure_data(user))]
+    elif stage_type == 67:
+        data = [(75009, core_data(user))]
+    elif stage_type in (11, 35):
+        command = 44009 if stage_type == 11 else 44023
+        data = [(cmd, value) for cmd, value in mythic_pushes(user) if cmd == command]
     elif stage_type == 8:
         from .challenge_data import enchantment_data
         data = [(24009, story_progress(user)), (42001, enchantment_data(user))]
@@ -217,14 +268,26 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
     elif stage_type == 12:
         data = [(47001, {'base_stage_list': [{'id': v['id'], 'clear_times': v['clear_times']}
                  for v in stage_progress(user, 12, catalog['teach'])]})]
-    elif stage_type in (13, 20, 76):
+    elif stage_type in (13, 76):
         data = [(47003, hero_teaching(user))]
+    elif stage_type in (20, 21):
+        from .hero_trial import trial_pushes
+        data = [(47003, hero_teaching(user))] if stage_type == 20 else []
+        data += trial_pushes(user, build_available_activities(), stage_type)
+    elif stage_type == 41:
+        data = []
     elif stage_type == 40:
         data = exploration_pushes(user)
-    elif stage_type in (602, 603, 71, 72, 73, 74, 84, 85, 86, 87, 89, 92, 75):
+    elif stage_type == 65:
+        from .push_box import push_box_pushes
+        data = [(code, page) for code, page in push_box_pushes(user, build_available_activities()) if code == 11091]
+    elif stage_type == 72:
+        from .resident_monster import monster_data
+        data = [(83401, monster_data(user))]
+    elif stage_type in (602, 603, 71, 73, 74, 84, 85, 86, 87, 89, 92, 75):
         from .resident_data import resident_pushes
         commands = {602: {24051}, 603: {89401}, 74: {83125}, 84: set(), 85: set(), 86: {68171}, 87: {89011},
-                    89: {68181}, 92: {89421}, 71: set(), 72: set(), 73: set(), 75: set()}[stage_type]
+                    89: {68181}, 92: {89421}, 71: set(), 73: set(), 75: set()}[stage_type]
         data = [(c, v) for c, v in resident_pushes(user) if c in commands]
         if stage_type == 74:
             resident = user.setdefault('resident', {})
@@ -239,16 +302,19 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
             data.append((28803, world_data(user)))
             data.append((86035, world_sea_data(user)))
         if stage_type in (86, 89):
+            from .currency_data import build_currency_balances
             from .resident_combat import combat_point_data
+            from .resident_points import point_reward_history
             state = user['resident']
             key = 'osiris' if stage_type == 86 else 'ash'
             current = state.get(key+'_current') or next((r for r in state[key]['pass_stages'] if r['stage_id'] == state.get(key+'_last_stage')), None)
             if current:
                 data.append((68177 if stage_type == 86 else 68183, {'pass_stage': current}))
-            data.append((60201, combat_point_data(user, 323801 if stage_type == 86 else 3639701)))
+            history, _ = point_reward_history(state['point_rewards'])
+            activity = 323801 if stage_type == 86 else 3639701
+            data.append((60201, combat_point_data(state, activity, build_currency_balances(user), history)))
     else:
-        commands = {7: {41001}, 10: {45001}, 100: {45101, 45201}, 11: {44009},
-                    35: {44023}, 1003: {55001}, 67: {75009}}.get(stage_type, set())
+        commands = {7: {41001}, 10: {45001}, 100: {45101, 45201}}.get(stage_type, set())
         data = [(cmd, value) for cmd, value in challenge_pushes(user) if cmd in commands]
     data += training_battle_pushes(user)
     # 战斗胜利会增加角色熟练度与出战次数，誓约任务面板需要同步最新进度。

@@ -38,12 +38,18 @@ class UserManager:
         with cls._lock:
             if cls._instance is None:
                 cls._instance = super(UserManager, cls).__new__(cls)
-                cls._instance._init_storage()
+                try:
+                    cls._instance._init_storage()
+                except Exception:
+                    cls._instance = None
+                    raise
         return cls._instance
 
     def _init_storage(self):
         USERS_DIR.mkdir(parents=True, exist_ok=True)
         CHAT_DIR.mkdir(parents=True, exist_ok=True)
+        self._card_recovery = False
+        self._recover_card_trade()
 
         if not META_FILE.exists():
             meta = {
@@ -64,6 +70,8 @@ class UserManager:
             self.get_or_create_user(account="Developer", default_nick="Developer")
 
     def _load_json(self, path: Path, default: Any) -> Any:
+        if self._card_recovery:
+            self._recover_card_trade()
         try:
             if path.exists():
                 with open(path, "r", encoding="utf-8") as f:
@@ -74,6 +82,8 @@ class UserManager:
 
     def _save_json(self, path: Path, data: Any):
         """原子保存并将写入失败交给调用方，避免向客户端报告虚假成功。"""
+        if self._card_recovery:
+            self._recover_card_trade()
         try:
             tmp = path.with_suffix(path.suffix + ".tmp")
             with open(tmp, "w", encoding="utf-8") as f:
@@ -167,6 +177,21 @@ class UserManager:
             self._save_json(USERS_DIR / f"{uid}.json", user_data)
             return user_data
 
+    def read_social_user(self, uid: int) -> Optional[dict]:
+        """只读独立账号副本，查询公开资料时不触发目标账号的存档修复和周期刷新。"""
+        if type(uid) is not int or not 0 < uid < 2**63:
+            return None
+        with self._lock:
+            if self._card_recovery:
+                self._recover_card_trade()
+            try:
+                user = json.loads((USERS_DIR / f'{uid}.json').read_text(encoding='utf-8'))
+            except FileNotFoundError:
+                return None
+        if not isinstance(user, dict) or user.get('uid') != uid:
+            raise ValueError('社交账号与存档不匹配')
+        return user
+
     def get_user_by_uid(self, uid: int) -> Optional[Dict[str, Any]]:
         """加载存档，备份修复通行证记录并补齐已保存等级对应的累计经验。"""
         with self._lock:
@@ -244,6 +269,77 @@ class UserManager:
             if uid:
                 user_file = USERS_DIR / f"{uid}.json"
                 self._save_json(user_file, user_data)
+
+    def reserve_card_trade_id(self) -> int:
+        """频道按编号去重。先持久化序号，写入失败时允许跳号，不能复用。"""
+        with self._lock:
+            meta = json.loads(META_FILE.read_bytes())
+            trade = meta.get('next_card_trade_id', 1)
+            if type(trade) is not int or not 0 < trade < 2**35:
+                raise ValueError('心愿编号超出客户端可解码范围')
+            meta['next_card_trade_id'] = trade + 1
+            self._save_meta(meta)
+            return trade
+
+    def _recover_card_trade(self) -> None:
+        """恢复期间独占存储，内部读取两个账号时避免再次触发恢复。"""
+        with self._lock:
+            self._restore_card_accounts()
+
+    def _restore_card_accounts(self) -> None:
+        """第二份存档带有成交编号才算提交。中途退出只需恢复发布者的集卡字段。"""
+        path = DATA_DIR / 'card-trade.pending'
+        self._card_recovery = False
+        try:
+            try:
+                journal = json.loads(path.read_bytes())
+            except FileNotFoundError:
+                return
+            owner_id, guest_id, trade = journal['owner'], journal['guest'], journal['trade_id']
+            before = journal['before']
+            if (owner_id == guest_id or any(type(n) is not int or not 0 < n < 2**63
+                                            for n in (owner_id, guest_id, trade)) or
+                    not isinstance(before.get('cards'), dict) or
+                    before['wish']['trade_id'] != trade or before['wish']['status'] != 0):
+                raise ValueError('换卡恢复记录无效')
+            owner = self.read_social_user(owner_id)
+            guest = self.read_social_user(guest_id)
+            if not owner or not guest:
+                raise ValueError('换卡存档缺失')
+            marker = guest.get('resident', {}).get('autochess_cards', {}).get('last_trade')
+            committed = marker == {'user_id': owner_id, 'trade_id': trade}
+            current = owner['resident']['autochess_cards']
+            if committed or current != before:
+                wish = current['wish']
+                if (wish['trade_id'] != trade or wish['status'] != 1 or
+                        wish['trade_user']['user_id'] != guest_id):
+                    raise ValueError('换卡存档与恢复记录不一致')
+                if not committed:
+                    owner['resident']['autochess_cards'] = before
+                    self.save_user(owner)
+            path.unlink()
+        except Exception as error:
+            self._card_recovery = True
+            raise OSError('无法恢复未完成的换卡') from error
+
+    def save_card_trade(self, owner: dict, guest: dict, before: dict) -> None:
+        """先写仅涉及卡牌的发布者，再写含奖励和成交编号的交换者。"""
+        with self._lock:
+            path = DATA_DIR / 'card-trade.pending'
+            trade = before['wish']['trade_id']
+            self._save_json(path, {'owner': owner['uid'], 'guest': guest['uid'],
+                                   'trade_id': trade, 'before': before})
+            try:
+                self.save_user(owner)
+                self.save_user(guest)
+            except Exception:
+                self._recover_card_trade()
+                raise
+            try:
+                path.unlink()
+            except OSError:
+                # 已提交的奖励不可回滚，下次访问存档前凭成交编号清理日志。
+                self._card_recovery = True
 
     def modify_currency(self, uid: int, gold: Optional[int] = None, diamond: Optional[int] = None,
                         stamina: Optional[int] = None, level: Optional[int] = None,
@@ -369,9 +465,21 @@ class UserManager:
                 user_data["custom_stickers"] = stickers
                 self._save_json(user_file, user_data)
 
+    def _load_chat(self, path: Path) -> list[dict]:
+        """只有缺失文件视为空历史，读取或解析失败时保留原文件。"""
+        try:
+            history = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return []
+        if not isinstance(history, list) or any(not isinstance(row, dict) for row in history):
+            raise ValueError('聊天记录无效')
+        return history
+
     def add_world_chat_message(self, uid: int, nick: str, icon: int, icon_frame: int,
                                msg_type: int, content: str, room_id: int = 1) -> Dict[str, Any]:
+        """验证历史后分配消息编号，保留最近五百条世界消息。"""
         with self._lock:
+            history = self._load_chat(CHAT_FILE)
             meta = self._load_json(META_FILE, {"next_msg_id": 1})
             msg_id = meta.get("next_msg_id", 1)
             meta["next_msg_id"] = msg_id + 1
@@ -391,7 +499,6 @@ class UserManager:
                 "chat_bubble": (self.get_user_by_uid(uid) or {}).get('profile', {}).get('chat_bubble', 9001)
             }
 
-            history = self._load_json(CHAT_FILE, [])
             history.append(chat_item)
             if len(history) > 500:
                 history = history[-500:]
@@ -405,9 +512,33 @@ class UserManager:
                 history = [m for m in history if m.get('room_id') == room_id]
             return history[-limit:]
 
-    def add_friend_chat_message(self, sender_uid: int, receiver_uid: int, nick: str,
-                               icon: int, icon_frame: int, msg_type: int, content: str) -> Dict[str, Any]:
+    def recall_chat(self, uid: int, request: dict) -> bool:
+        """只删除本人在指定房间或私聊中发送的那条消息，同时撤销待投递状态。"""
+        channel = request['channel_type']
+        if uid <= 0 or request['sender_uid'] != uid or request['msg_id'] <= 0 or request['channel_id'] <= 0:
+            return False
+        if channel == 1 and request['channel_id'] == 1:
+            path, target = CHAT_FILE, 'room_id'
+        elif channel == 2:
+            path, target = FRIEND_CHAT_FILE, 'receive_uid'
+        else:
+            return False
         with self._lock:
+            history = self._load_chat(path)
+            for index, row in enumerate(history):
+                if (row.get('uid') == uid and row.get('msg_id') == request['msg_id']
+                        and row.get(target) == request['channel_id']):
+                    del history[index]
+                    self._save_json(path, history)
+                    return True
+        return False
+
+    def add_friend_chat_message(self, sender_uid: int, receiver_uid: int, nick: str,
+                               icon: int, icon_frame: int, msg_type: int, content: str,
+                               friendship: int = 0) -> Dict[str, Any]:
+        """待确认消息绑定本次好友关系，删除再添加后不重放旧私聊。"""
+        with self._lock:
+            history = self._load_chat(FRIEND_CHAT_FILE)
             meta = self._load_json(META_FILE, {"next_msg_id": 1})
             msg_id = meta.get("next_msg_id", 1)
             meta["next_msg_id"] = msg_id + 1
@@ -417,6 +548,7 @@ class UserManager:
                 "msg_id": msg_id,
                 "uid": sender_uid,
                 "receive_uid": receiver_uid,
+                "pending_since": friendship,
                 "nick": nick,
                 "icon": icon,
                 "icon_frame": icon_frame,
@@ -427,7 +559,6 @@ class UserManager:
                 "chat_bubble": (self.get_user_by_uid(sender_uid) or {}).get('profile', {}).get('chat_bubble', 9001)
             }
 
-            history = self._load_json(FRIEND_CHAT_FILE, [])
             history.append(chat_item)
             if len(history) > 200:
                 history = history[-200:]

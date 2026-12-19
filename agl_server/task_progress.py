@@ -4,13 +4,40 @@ import time
 
 from .battle_rewards import grant_rewards
 from .gameplay_protocol import read_client_data
+from .regression import active_regression, advance_regression_tasks, regression_catalog, regression_tasks
 from .server_clock import business_day
+from .new_server import NEW_SERVER, new_server_login, new_server_open
+from .spring_stamp import STAMP_ACTIVITY, stamp_task_open
+
+
+_CLUE_TASK_ACTIVITIES = {200047, 290044, 3500411, 3900411}
+_DAILY_ACTIVITIES = {
+    *_CLUE_TASK_ACTIVITIES,
+    141931, 190045, 190046, 190047, 202341, 222541,
+    270045, 4100401, 4042601, 4042902,
+    170045, 222142, 302142, 322142, 3600411, 4100403,
+    190044, 280050, 330042, 3800403, 4200409,
+}
+
+
+def advance_activity_task(tasks: dict, task_id: int, value: int) -> bool:
+    """用活动的累计事实单调更新任务，保留已领取标记及存档扩展字段。"""
+    key = str(task_id)
+    entry = tasks.get(key, {})
+    if entry.get('complete_flag') or entry.get('progress', 0) >= value:
+        return False
+    entry.update(progress=value, complete_flag=0)
+    tasks[key] = entry
+    return True
 
 
 def refresh_task_periods(user: dict, now: int | None = None) -> None:
-    """以北京时间重置每日和每周任务，保留剧情与长期任务。"""
+    """按业务日与周重置任务和邀约次数，保留长期进度。"""
     from .gameplay_data import client_catalog
     day = business_day(int(time.time()) if now is None else now)
+    if 'invite_plot' in user:
+        from .invite_plot import refresh_invite_day
+        refresh_invite_day(user, day)
     periods = {6: day, 5: (day-4) // 7}
     saved = user.setdefault('task_periods', {})
     tasks = user.setdefault('tasks', {})
@@ -18,7 +45,9 @@ def refresh_task_periods(user: dict, now: int | None = None) -> None:
         key = str(kind)
         if key in saved and saved[key] != current:
             for cfg in client_catalog()['tasks']:
-                if cfg['type'] == kind:
+                daily = kind == 6 and cfg['type'] == 3001 and cfg['activity_id'] in _DAILY_ACTIVITIES
+                opening = cfg['activity_id'] == NEW_SERVER and cfg['type'] == (1001 if kind == 6 else 1002)
+                if cfg['type'] == kind or daily or opening:
                     tasks.pop(str(cfg['id']), None)
             user.setdefault('task_points', {}).pop('1' if kind == 6 else '3', None)
             if kind == 5:
@@ -26,19 +55,34 @@ def refresh_task_periods(user: dict, now: int | None = None) -> None:
         saved[key] = current
 
 
-def update_task_progress(user: dict, condition: int, amount: int = 1, parameter: int = 0) -> None:
-    """由已验证的登录、通关、消耗和交互事件更新当前可见任务。"""
+def update_task_progress(user: dict, condition: int, amount: int = 1, parameter: int = 0) -> bool:
+    """更新当前可见任务，新服和线索活动的累计登录按业务日计数。"""
     from .gameplay_data import client_catalog, task_data
     active = {row['id'] for row in task_data(user)['assignment_list']}
+    changed = False
+    opening = None
     for cfg in client_catalog()['tasks']:
         if cfg['id'] not in active or cfg['condition'] != condition:
             continue
+        if cfg['activity_id'] == NEW_SERVER:
+            if opening is None:
+                opening = new_server_login(user) if condition == 1 else new_server_open(user)
+            if not opening:
+                continue
         params = cfg.get('additional_parameter') or []
         if params and params[0] not in (0, parameter):
             continue
         entry = user.setdefault('tasks', {}).setdefault(str(cfg['id']), {'progress': 0, 'complete_flag': 0})
         if entry['complete_flag'] == 0:
-            entry['progress'] = min(cfg['need'], entry['progress'] + amount)
+            if condition == 1 and cfg['activity_id'] in _CLUE_TASK_ACTIVITIES:
+                day = business_day(int(time.time()))
+                if entry.get('login_day', -1) >= day:
+                    continue
+                entry['login_day'] = day
+            progress = min(cfg['need'], entry['progress'] + amount)
+            changed |= progress != entry['progress']
+            entry['progress'] = progress
+    return advance_regression_tasks(user, condition, amount, parameter) or changed
 
 
 def claim_available_task_points(user: dict, point_id: int) -> list[dict]:
@@ -57,21 +101,32 @@ def claim_available_task_points(user: dict, point_id: int) -> list[dict]:
 
 
 def claim_tasks(user: dict, ids: list[int], task_type: int = 0) -> dict:
-    """整批校验任务；每日、每周空列表分别领取活跃度 1、3 的达成奖励。"""
+    """整批校验进度、盖章章节和新服活动资格，日周空列表领取活跃度奖励。"""
     from .gameplay_data import client_catalog, task_data
     active = {row['id'] for row in task_data(user)['assignment_list']}
     catalog = {cfg['id']: cfg for cfg in client_catalog()['tasks']}
+    regression = active_regression(user)
+    if regression:
+        catalog.update((cfg['id'], cfg) for cfg in regression_tasks(regression['return_vs_id']))
     if (not ids and task_type not in (6, 5)) or len(set(ids)) != len(ids):
         raise ValueError('任务列表为空或重复')
     rewards = []
     for task_id in ids:
         cfg = catalog.get(task_id)
+        if cfg and cfg['activity_id'] == STAMP_ACTIVITY and not stamp_task_open(task_id):
+            raise ValueError('春节盖章任务未开放')
+        if cfg and cfg['activity_id'] == NEW_SERVER and not new_server_open(user):
+            raise ValueError('新服任务未开放')
         progress = user.get('tasks', {}).get(str(task_id), {})
         if task_id not in active or not cfg or progress.get('complete_flag') or progress.get('progress', 0) < cfg['need']:
             raise ValueError('任务尚未完成或奖励已领取')
         rewards.extend({'id': item, 'num': amount} for item, amount in cfg['reward'])
     for task_id in ids:
         user['tasks'][str(task_id)]['complete_flag'] = 1
+    if regression:
+        retrieve_id, count = regression_catalog()['retrieve']
+        if retrieve_id in ids:
+            regression['find_time'] = regression.get('find_time', 0) + count
     grant_rewards(user, rewards)
     update_task_progress(user, 300, sum(r['num'] for r in rewards if r['id'] == 22), 22)
     point_id = {6: 1, 5: 3}.get(task_type)

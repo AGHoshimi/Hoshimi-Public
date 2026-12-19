@@ -147,7 +147,7 @@ def validate_chapter_stage(user, stage):
 
 
 def update_chapter_tasks(user):
-    """剧情与专用任务只取真实战斗和已领取记录，保存后可在重启时恢复。"""
+    """剧情、专用和活动挑战任务只取指定主线的真实通关与领取记录。"""
     from .gameplay_data import client_catalog
     catalog, saved = client_catalog()['tasks'], user.setdefault('tasks', {})
     claimed = {}
@@ -162,7 +162,7 @@ def update_chapter_tasks(user):
             if saved.get(key, {}).get('complete_flag'):
                 phase = cfg['phase']
                 claimed[phase] = claimed.get(phase, 0) + 1
-        if condition != 401 or kind not in (3, 801, 802, 803, 804):
+        if condition != 401 or kind not in (3, 801, 802, 803, 804, 3002):
             continue
         value = cleared_stage_count(user, cfg['additional_parameter'][0])
         if not value and key not in saved:

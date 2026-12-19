@@ -2,8 +2,7 @@
 
 ``server.handle_tcp_message`` 对没有业务分支的 CS 指令统一走
 ``auto_responder.generate_response`` 或通用编码路径，这两条路径按协议元数据
-补齐必填字段，返回体数据全为默认值（多数协议 ``result=1``，仅 14042、32054
-等少数协议带成功结果）。这类响应不会报错，客户端表现为"点得动、看得开、
+补齐必填字段，带 ``result`` 的兜底响应返回 1。这类响应的业务数据为空，客户端表现为"点得动、看得开、
 数据永远空"，因此必须显式记录，否则无法回答"客户端到底请求了哪些
 本服未实现的协议"。
 
@@ -33,6 +32,50 @@ _fallback_hits: Counter = Counter()
 _fallback_seen: dict = {}
 # 已由业务分支显式实现的 CS 指令。
 _implemented: set = set()
+
+_PARTIAL_PROTOCOLS = {
+    11024: '仅恢复可信存档奖池；缺少官方奖励清单及抽取权重。',
+    11026: '仅恢复可信存档奖池；缺少官方重置规则。',
+    11032: '已按难度通关领奖。协议奖励字段为 give，客户端回调读取 item_list，弹窗兼容性待确认。',
+    60032: '旧版整队保存复用 63008，支持自有角色。当前缺少 11071 对应的活动试用名单。',
+    60060: '深海幻梦支持显式排期下的首通领奖，当前客户端缺少活动表条目和 607801 试用模板。',
+    61054: '已按最高生存秒数领奖。战败计时为本地规则，协议字段为 give，客户端回调读取 reward_list，弹窗兼容性待确认。',
+    62002: '可领取显式旧版周期的签到；旧版资格创建路径未证实。',
+    62004: '可领取显式旧版周期的礼包；旧版资格创建路径未证实。',
+    62006: '缺少可信概率及耗尽兜底规则；请求拒绝且不扣款。',
+    62008: '可按已存累计值及购买标记领奖；累计和购买生产路径未证实。',
+    64112: '按未盖章的格子等概率抽取，官方落点权重未确认。',
+    65210: '按当前客户端的道具表和 100000 分上限结算。旧期任务产出 53107，当前道具表消耗 53207，旧期扣费规则待确认。',
+    65306: '普通拼图放置顺序和单次定位采用本地规则，旋转拼图按配置初始布局开放，分组开放时间未确认。',
+    65308: '支持普通移动原子批处理。未找到客户端调用，is_force 非零的语义未确认，暂时拒绝。',
+    72004: '制作成功按配方发放月饼，操作失败按本地规则消耗馅料且不产出，未知口味的掉落规则未确认。',
+    72014: '按发布时间和账号排序推荐可见委托，配置中各组名额的分配方式未确认。',
+    72020: '按发布时间和账号排序推荐可见委托，配置中各组名额的分配方式未确认。',
+    72102: '开宴按物品编号升序消耗三个月饼，原始扣除顺序未确认。',
+    72108: '按配置唯一一档发放拜访礼，首列数值的概率含义未确认。',
+    72202: '按客户端单抽入口消耗一份道具，在未满级线索中等概率抽取，官方权重未确认。',
+    76402: '已保存本地祝福信、选择和积分，玩家间的信件分配规则未确认。',
+    76414: '当日祈福和补签按预热选奖发放，未选奖日期缺少补位规则，不扣费。',
+    79104: '集成考验旧期 333231 的技能解锁条件引用后期关卡，未推断跨期替代规则。',
+    79511: '按历史最高星级累计目标，战报不含用时，无法复核计时星级和低星重玩规则。',
+    79512: '使用本地关卡天数与强化池校验战报，胜利日边界及格子图鉴来源未获实机确认。',
+    83104: '本地按剩余份数等概率抽取，耗尽后使用配置兜底，官方抽取权重未确认。',
+    83106: '支持按任务代币累计、免费档与已存付费资格领奖，未接入 701 的购买资格来源。',
+    84312: '支持本地换装和配套场景，单价 1 逐件折扣取整为 0。场景使用本地商品映射，原始价格、返还规则和专用错误码未确认。',
+    84322: '手动发射按落点发奖，跳过动画时按挡板宽度抽档，档内按剩余份数抽取。官方随机权重未确认。',
+    86026: '春节盖章可确认已领任务并联动弹珠，箱庭等前置玩法的进度来源仍不完整。',
+    87008: '已按抓取分数与角色加成校验星级，缺逐关物件清单，无法核实每种物件的数量上限。',
+    89512: '按剩余奖位等概率无放回抽取，官方奖级权重未确认。',
+    61006: '已接入六骰奖级、分期奖池和连续补偿。官方普通骰面概率及保底抽取权重未确认。',
+    79402: '按配置区间等概率取整并随机排列展示角色。官方金额分布和角色位置权重未确认。',
+    27030: '只接入相聚之邀频道 1001，限本人开宴跳转。远征频道的公会成员范围尚未接入。',
+    27500: '已接入相聚之邀的手动刷新，每位房主展示当日最新一条，至多 50 条。原服筛选规则待确认。',
+    86018: '已核对顾客和关卡，重复制作按不同菜肴计任务进度。后续箱庭主线加成来源尚未全部接通。',
+    86022: '每六分钟按配置累积，周四五点刷新。初始待领 100、货币 54116 和跨周保留未领报酬采用本地规则。',
+    60002: '每日积分与宝箱受配置限制。鱼种和长度在有效范围内等概率抽取，原服权重及单局上报上限未确认。',
+    60010: '按业务日限制向每位好友赠送三次，同一收件人同秒只能收到一次，官方重置周期待确认。',
+    60018: '按图鉴价格和上架偏移兑换，批量兑换抽取一次长度并保留历史最大值，官方长度规则未确认。',
+}
 
 # 模块级常量求值沙箱：只放行构造集合/字典/元组所需的内建函数。
 _SAFE_EVAL_GLOBALS = {'__builtins__': {}, 'set': set, 'frozenset': frozenset,
@@ -167,7 +210,7 @@ def dispatch_commands() -> set:
     """解析分发链与业务模块命令集合，得出已被业务处理的协议号。
 
     分发链里同时存在 ``elif cmd == 20012:``、``if cmd == 30004:``
-    和 ``cmd in (14042, 32054)`` 三种写法，因此三种形式都要匹配；
+    和 ``cmd in (12012, 12112, 19012, 32036)`` 三种写法，因此三种形式都要匹配；
     另有一批指令交给业务模块（如商店 20012、签到、日常），
     这些模块各自导出 ``*_COMMANDS`` 集合、``set(range(...))`` 区间，
     或以协议号作为字典键的常量表，一并解析，避免手工维护一份会过期的清单。
@@ -188,7 +231,7 @@ def dispatch_commands() -> set:
 
 
 def _module_constants(path: Path, source: str):
-    """解析模块级常量赋值，产出可求值的值。
+    """解析模块级常量，装饰到期映射只取请求键，排除值中的推送编号。
 
     常量之间存在引用（如 ``PROFILE_COMMANDS = set(PROFILE_FIELDS)``），
     因此按源码顺序单遍求值：每解析出一个常量就立即注入后续语句的求值环境。
@@ -215,7 +258,7 @@ def _module_constants(path: Path, source: str):
         if value is not _EVAL_FAILED:
             for name in names:
                 scope.setdefault(name, value)
-            yield value
+            yield tuple(value) if isinstance(value, dict) and 'OVERDUE_COMMANDS' in names else value
 
 
 def _eval_constant(node, path: Path, scope: dict):
@@ -261,7 +304,7 @@ def _protocol_numbers(value) -> set:
 
 
 def build_report(map_path=DEFAULT_MAP_PATH) -> str:
-    """生成 Markdown 覆盖报告，区分业务实现、运行期兜底与静态引用。"""
+    """生成覆盖报告，分别说明显式接入、已知功能缺口、兜底与静态引用。"""
     index = protocol_index(map_path)
     index_keys = set(index)
     summary = fallback_summary()
@@ -273,6 +316,7 @@ def build_report(map_path=DEFAULT_MAP_PATH) -> str:
     hits = {cmd: row for cmd, row in hits.items() if cmd in index_keys}
 
     implemented_ids = sorted(int(key) for key in index if int(key) in implemented)
+    partial_ids = [cmd for cmd in implemented_ids if cmd in _PARTIAL_PROTOCOLS]
     # 已实现指令即使历史日志中有兜底命中，也不再属于当前缺口。
     fallback_ids = sorted(int(key) for key in index
                           if key in hits and int(key) not in implemented)
@@ -283,27 +327,34 @@ def build_report(map_path=DEFAULT_MAP_PATH) -> str:
              '本文件由 `protocol_coverage.write_report()` 生成，'
              '用于回答"客户端请求了哪些本服没有业务实现的协议"。', '',
              '生成命令：`python -B -c "import protocol_coverage as p; p.record_implemented(p.dispatch_commands()); p.write_report()"`。',
-             '', '三种状态互不重叠：', '',
-             '- **业务实现**：`server.handle_tcp_message` 中存在显式 `cmd` 分支。',
+             '', '分发接入和功能完整性分别统计：', '',
+             '- **业务接入**：分发链或业务模块显式处理该指令，不代表逐项端到端验收。',
+             '- **已知部分实现**：业务接入中仍缺少规则或状态生产路径的协议，详见限制清单。',
              '- **兜底应答**：客户端实际请求过但没有业务分支，由 `auto_responder` '
              '或通用编码路径补齐必填字段后返回，数据全为默认值。',
              '- **静态引用**：编号只在源码文字中出现（含注释与文档），不等于有业务处理。', '',
-             '兜底应答多数协议返回 `result=1`，仅 14042、32054 等少数协议返回成功结果；'
-             '无论哪种情况，业务数据都是空的。命中次数取自 `data/gm/protocol_fallback.jsonl`，'
+             '带 `result` 的兜底应答返回 1，业务数据为空。命中次数取自 `data/gm/protocol_fallback.jsonl`，'
              '因此跨进程重启累计；已实现指令的历史命中不计入当前缺口。', '',
              '## 汇总', '', '| 指标 | 数值 |', '|---|---|',
              f'| CS 协议总数 | {len(index)} |',
-             f'| 业务实现 | {len(implemented_ids)} |',
+             f'| 业务接入 | {len(implemented_ids)} |',
+             f'| 已知部分实现（包含在业务接入中） | {len(partial_ids)} |',
              f'| 兜底应答（运行期实测命中） | {len(fallback_ids)} |',
              f'| 兜底应答累计请求次数 | {sum(hits[str(cmd)]["hits"] for cmd in fallback_ids)} |',
              f'| 未被实现也未被请求 | {len(untouched)} |',
              f'| 源码中出现过的协议号 | {len([c for c in referenced if c in {int(k) for k in index}])} |',
-             '', '## 业务实现清单', '', '| CS 协议 | 字段 | 标签 |', '|---|---|---|']
+             '', '## 业务接入清单', '', '| CS 协议 | 字段 | 标签 | 状态 |', '|---|---|---|---|']
     for cmd in implemented_ids:
         entry = index[str(cmd)]
-        lines.append(f'| {cmd} | {_field_text(entry)} | {_label_text(entry)} |')
+        status = '部分实现' if cmd in _PARTIAL_PROTOCOLS else '已接入'
+        lines.append(f'| {cmd} | {_field_text(entry)} | {_label_text(entry)} | {status} |')
     if not implemented_ids:
-        lines.append('| （未登记） | | |')
+        lines.append('| （未登记） | | | |')
+
+    lines += ['', '## 已知部分实现', '', '| CS 协议 | 当前限制 |', '|---|---|']
+    lines += [f'| {cmd} | {_PARTIAL_PROTOCOLS[cmd]} |' for cmd in partial_ids]
+    if not partial_ids:
+        lines.append('| （未登记） | |')
 
     lines += ['', '## 兜底应答明细', '',
               '这些是当前真实缺口：客户端会发起请求，服务端返回空数据。', '',
