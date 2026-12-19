@@ -5,15 +5,17 @@ from datetime import datetime, timedelta, timezone
 import time
 
 from .battle_rewards import grant_rewards, inventory_pushes, spend_items
-from .gameplay_protocol import decode_message, read_client_data
-from .proto_bridge import get_bridge
+from .daily_progress import daily_catalog
+from .gameplay_protocol import read_client_data
 from .push_data import SHOP_GOODS_NOREFRESH
 from .supply_data import build_supply_goods, direct_skin_goods, SUPPLY_DEFINITIONS
 from .task_progress import update_task_progress
-from .server_clock import refresh_hour
+from .server_clock import business_day, refresh_hour
 from .skin_draw_catalog import skin_shop_goods
 from .skin_draw_progress import owns_unique
 from .currency_data import build_currency_balances
+
+DAILY_SHOP = 2
 
 
 class ShopPurchaseLimitError(ValueError):
@@ -102,28 +104,87 @@ def shop_good(good_id: int, shop_id: int) -> dict:
     return cfg
 
 
-def shop_stock(user: dict) -> dict:
-    """恢复所有商店已购买次数，保持原有商品下发范围。"""
-    refresh_shop_periods(user)
-    supplies = build_supply_goods()
+def _stock_goods() -> dict[int, list[int]]:
+    """合并本地商店目录，供库存和红点确认使用同一组店铺。"""
     goods = {sid: list(ids) for sid, ids in SHOP_GOODS_NOREFRESH.items()}
     goods.setdefault(20, [])
     for sid, ids in skin_shop_goods().items():
         goods[sid] = sorted(set(goods.get(sid, [])) | set(ids))
-    for sid, items in supplies.items():
+    for sid, items in build_supply_goods().items():
         goods.setdefault(sid, []).extend(item['goods_id'] for item in items)
+    return goods
+
+
+def clear_shop_tag(user: dict, shop_id: int) -> bool:
+    """清除已下发店铺的上新标记，重复确认不触发保存。"""
+    if shop_id not in _stock_goods() and not (shop_id == 14 and user.get('shop_purchases', {}).get('14')):
+        raise ValueError('商店不存在')
+    tags = user.get('shop_tags', [])
+    if shop_id not in tags:
+        return False
+    user['shop_tags'] = [i for i in tags if i != shop_id]
+    return True
+
+
+def _daily_refresh_count(user: dict, now: int) -> int:
+    """旧档和过期记录从零开始，损坏的记录按次数用尽处理，避免重置付费档位。"""
+    if 'daily_shop_refresh' not in user:
+        return 0
+    state = user['daily_shop_refresh']
+    day = business_day(now)
+    limit = daily_catalog()['shop_refresh_limit']
+    if not isinstance(state, dict) or type(state.get('day')) is not int or not 0 <= state['day'] <= day \
+            or type(state.get('count')) is not int or not 0 <= state['count'] <= limit:
+        return limit
+    return state['count'] if state['day'] == day else 0
+
+
+def _shop_info(user: dict, shop_id: int, goods: list[int], now: int, deadlines: dict) -> dict:
+    """单店变化与全店初始化使用同一份购买次数、刷新次数和标记。"""
+    counts = user.get('shop_purchases', {}).get(str(shop_id), {})
+    return {'shop_id': shop_id, 'is_need_tag': shop_id in user.get('shop_tags', []),
+            'refresh_times': _daily_refresh_count(user, now) if shop_id == DAILY_SHOP else 0,
+            'goods_list': [{'goods_id': gid, 'buy_times': counts.get(str(gid), 0),
+                            'next_refresh_timestamp': deadlines.get(shop_good(gid, shop_id).get('refresh_cycle'), 0)}
+                           for gid in goods]}
+
+
+def refresh_daily_shop(user: dict, shop_id: int, now: int) -> dict:
+    """按当日档位扣钻，只补回每日采购中允许主动刷新的日限购商品。"""
+    if shop_id != DAILY_SHOP:
+        raise ValueError('该商店不支持主动刷新')
+    cfg = daily_catalog()
+    count = _daily_refresh_count(user, now)
+    if count >= cfg['shop_refresh_limit'] or count >= len(cfg['exchange']):
+        raise ValueError('今日刷新次数已用完')
+    cost = cfg['exchange'][count].get('shop_money_refresh')
+    goods = _stock_goods().get(shop_id)
+    if not goods or type(cost) is not int or cost <= 0:
+        raise ValueError('商店刷新配置无效')
+    refresh_shop_periods(user, now)
+    spend_items(user, [{'id': 1, 'num': cost}])
+    counts = user.get('shop_purchases', {}).get(str(shop_id), {})
+    for good in counts:
+        rule = shop_catalog().get(good, {})
+        if rule.get('shop_id') == shop_id and rule.get('shop_refresh') == 1 and rule.get('refresh_cycle') == 4:
+            counts[good] = 0
+    user['daily_shop_refresh'] = {'day': business_day(now), 'count': count + 1}
+    return _shop_info(user, shop_id, goods, now, {cycle: period_end(cycle, now) for cycle in (2, 3, 4)})
+
+
+def shop_stock(user: dict, now: int | None = None) -> dict:
+    """按同一时刻重置限购，恢复每家店的上新标记和商品刷新时间。"""
+    if now is None:
+        now = int(time.time())
+    refresh_shop_periods(user, now)
+    deadlines = {cycle: period_end(cycle, now) for cycle in (2, 3, 4)}
+    goods = _stock_goods()
     # 静态商品平时由客户端补齐，重登时显式携带已买商品的历史次数。
     bought_modules = user.get('shop_purchases', {}).get('14', {})
     if bought_modules:
         goods[14] = sorted(set(goods.get(14, [])) |
                            {gid for gid in module_shop_limits() if str(gid) in bought_modules})
-    result = decode_message(20009, get_bridge().encode_sc_20009(goods), 'sc')
-    counts = user.get('shop_purchases', {})
-    for shop in result['shop_item_list']:
-        for item in shop['goods_list']:
-            item['buy_times'] = counts.get(str(shop['shop_id']), {}).get(str(item['goods_id']), 0)
-            item['next_refresh_timestamp'] = period_end(shop_good(item['goods_id'], shop['shop_id']).get('refresh_cycle', 0))
-    return result
+    return {'shop_item_list': [_shop_info(user, sid, goods[sid], now, deadlines) for sid in sorted(goods)]}
 
 
 def buy_goods(user: dict, request: dict) -> dict:

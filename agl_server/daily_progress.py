@@ -10,6 +10,13 @@ from .server_clock import business_day, refresh_hour
 from .task_progress import update_task_progress
 
 DAILY_COMMANDS = {15012, 15016, 15020, 12046, 59002, 59004, 59012, 59014}
+NEWBIE_TAG_COMMANDS = {
+    59016: ('first_monthly_card_reward', 'is_new_tag_role_reward'),
+    59018: ('first_monthly_card_reward', 'is_new_tag_sign_reward'),
+    59020: ('first_recharge_reward', 'is_new_recharge_6'),
+    59022: ('first_recharge_reward', 'is_new_recharge_18'),
+    59024: ('first_battlepass_reward', 'is_new_battlepass_reward'),
+}
 
 
 def server_day(timestamp: int) -> int:
@@ -19,10 +26,12 @@ def server_day(timestamp: int) -> int:
 
 @lru_cache(maxsize=1)
 def daily_catalog() -> dict:
-    """读取兑换价格、每日体力和新手奖励，金额不接受客户端覆盖。"""
+    """读取兑换、每日采购、体力和新手奖励的配置。"""
     return read_client_data('''(function()
         local g=require('GameSetting');local r={}
         r.exchange=require('GameCurrencyBuySetting')
+        local shop=require('ShopListCfg')[2]
+        r.shop_refresh_limit=shop and shop.initiative_refresh==1 and shop.refresh_num_limit or 0
         r.fatigue=g.daily_free_physical_strength.value
         r.levels=g.levelup_reward.value
         r.coin_limit=g.coin_max_buy_time.value[1]
@@ -43,24 +52,38 @@ def daily_state(user: dict, now: int | None = None) -> dict:
     return state
 
 
-def newbie_data(user: dict) -> dict:
-    """恢复当前新手版本的签到、等级领奖、充值状态和任务阶段。"""
+def clear_newbie_tag(user: dict, command: int) -> bool:
+    """只确认对应提示，按需复制存档子项，保留领取记录和其余标记。"""
+    _, field = NEWBIE_TAG_COMMANDS[command]
     state = user.get('newbie', {})
+    tags = state.get('new_tags', {})
+    if not isinstance(tags, dict) or tags.get(field) is not True:
+        return False
+    tags = tags.copy()
+    del tags[field]
+    user['newbie'] = {**state, 'new_tags': tags}
+    return True
+
+
+def newbie_data(user: dict) -> dict:
+    """恢复签到、等级、任务和待确认提示，提示状态独立于领取资格。"""
+    state = user.get('newbie', {})
+    tags = state.get('new_tags', {})
+    recharge = {
+        'first_recharge_reward': {
+            'first_gear_recharge_reward': 2, 'second_gear_recharge_flag': True,
+            'now_sign_times': 0, 'last_sign_timestamp': 0},
+        'first_monthly_card_reward': {
+            'flag': True, 'role_reward_flag': True, 'sign_times': 30, 'sign_reward_flag': True},
+        'first_battlepass_reward': {'first_battlepass_reward': 2},
+    }
+    for group, field in NEWBIE_TAG_COMMANDS.values():
+        recharge[group][field] = isinstance(tags, dict) and tags.get(field) is True
     return {'completed_time': state.get('completed_time', 0), 'max_phase': state.get('max_phase', 1),
         'version_id': 3, 'trigger_time': state.get('trigger_time', user.get('created_at', int(time.time()))),
         'newbie_sign': state.get('sign', {'now_sign_times': 0, 'last_sign_timestamp': 0}),
         'newbie_level_reward': {'received_level_list': state.get('levels', [])},
-        'newbie_recharge_reward': {
-            'first_recharge_reward': {
-                'first_gear_recharge_reward': 2, 'second_gear_recharge_flag': True,
-                'now_sign_times': 0, 'last_sign_timestamp': 0,
-                'is_new_recharge_6': False, 'is_new_recharge_18': False},
-            'first_monthly_card_reward': {
-                'flag': True, 'role_reward_flag': True, 'sign_times': 30,
-                'sign_reward_flag': True, 'is_new_tag_role_reward': False,
-                'is_new_tag_sign_reward': False},
-            'first_battlepass_reward': {
-                'first_battlepass_reward': 2, 'is_new_battlepass_reward': False}},
+        'newbie_recharge_reward': recharge,
         'got_pt_id_list': state.get('pt_rewards', [])}
 
 

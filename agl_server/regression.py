@@ -1,0 +1,348 @@
+"""新版回归周期与旧版签到、礼包和 BP 领奖。"""
+
+from datetime import date
+from functools import lru_cache
+import time
+
+from .activity_data import build_available_activities
+from .gameplay_protocol import read_client_data
+from .item_catalog import give_items
+from .server_clock import business_day, refresh_hour
+
+
+@lru_cache(maxsize=1)
+def legacy_regression_catalog():
+    """读取旧版的签到、礼包、BP 门槛和奖励，不把奖池总数解释成抽取概率。"""
+    return read_client_data('''(function()
+        local cfg,signs,bp=require('RegressionCfg'),require('SignCfg'),require('RegressionBPTaskCfg')
+        local settings=require('GameSetting')
+        local result={duration=settings.return_duration_time.value[1],versions={}}
+        for _,id in ipairs(cfg.all) do
+            local row=cfg[id]
+            local version={vs=id,gift=row.gift,signs={},bp={}}
+            for _,sign in ipairs(row.sign_reward) do
+                version.signs[#version.signs+1]={id=sign,reward=signs[sign].reward}
+            end
+            for _,task in ipairs(row.regression_bp) do version.bp[#version.bp+1]=bp[task] end
+            result.versions[#result.versions+1]=version
+        end
+        return result
+    end)()''')
+
+
+def legacy_regression_state(user, now=None):
+    """只恢复明确记录的旧版周期；新版周期不能兑换旧版奖励。"""
+    state = user.get('regression_legacy')
+    if state is None:
+        return None
+    if not isinstance(state, dict):
+        raise ValueError('旧版回归存档字段无效')
+    if not state:
+        return None
+    now = int(time.time()) if now is None else now
+    version_id = state.get('vs', 0)
+    login_time = state.get('return_login_time', 0)
+    if type(version_id) is not int or type(login_time) is not int or not 0 <= version_id <= 0xffffffff or not 0 <= login_time <= 0xffffffff:
+        raise ValueError('旧版回归存档字段无效')
+    version = next((row for row in legacy_regression_catalog()['versions'] if row['vs'] == version_id), None)
+    if not version or login_time <= 0 or login_time > now:
+        return None
+    if now >= login_time + legacy_regression_catalog()['duration'] * 86400:
+        return None
+    for field in ('receive_sign_index', 'last_update_receive_time', 'is_receive_gift', 'acc_num', 'return_last_offline_time'):
+        value = state.get(field, 0)
+        if type(value) is not int or not 0 <= value <= 0xffffffff:
+            raise ValueError('旧版回归存档字段无效')
+    if state.get('receive_sign_index', 0) > len(version['signs']) or state.get('is_receive_gift', 0) > 1:
+        raise ValueError('旧版回归领取状态无效')
+    received = state.get('received_sign_list', [])
+    if not isinstance(received, list) or any(type(index) is not int or not 1 <= index <= len(version['signs']) for index in received):
+        raise ValueError('旧版回归签到记录无效')
+    if len(set(received)) != len(received):
+        raise ValueError('旧版回归签到记录重复')
+    bp = state.get('bp', {})
+    if not isinstance(bp, dict) or type(bp.get('is_recharge', 0)) is not int or bp.get('is_recharge', 0) not in (0, 1):
+        raise ValueError('旧版回归 BP 购买记录无效')
+    records = bp.get('bp_assignment', [])
+    if not isinstance(records, list):
+        raise ValueError('旧版回归 BP 领取记录无效')
+    known = {row['id'] for row in version['bp']}
+    seen = set()
+    for record in records:
+        if not isinstance(record, dict) or type(record.get('id')) is not int or record['id'] not in known or record['id'] in seen:
+            raise ValueError('旧版回归 BP 领取记录无效')
+        for field in ('is_receive_reward', 'is_receive_recharge_reward'):
+            if type(record.get(field, 0)) is not int or record.get(field, 0) not in (0, 1):
+                raise ValueError('旧版回归 BP 领取记录无效')
+        seen.add(record['id'])
+    pool = state.get('gashapon_reward', [])
+    if not isinstance(pool, list):
+        raise ValueError('旧版回归扭蛋余量无效')
+    seen = set()
+    for record in pool:
+        if not isinstance(record, dict):
+            raise ValueError('旧版回归扭蛋余量无效')
+        item_id, remaining = record.get('id', 0), record.get('residual_num', 0)
+        if type(item_id) is not int or not 0 < item_id <= 0xffffffff or item_id in seen:
+            raise ValueError('旧版回归扭蛋余量无效')
+        if type(remaining) is not int or not 0 <= remaining <= 0xffffffff:
+            raise ValueError('旧版回归扭蛋余量无效')
+        seen.add(item_id)
+    return state, version
+
+
+def refresh_legacy_regression(state, version, now):
+    """按旧客户端的累计索引语义，每个实际登录业务日追加一项签到。"""
+    previous = state.get('last_update_receive_time', 0)
+    if business_day(now) > business_day(previous):
+        state['receive_sign_index'] = min(state.get('receive_sign_index', 0) + 1, len(version['signs']))
+        state['last_update_receive_time'] = now
+
+
+def legacy_regression_pushes(user):
+    """以 62001 恢复旧版周期、累计签到、礼包、池余量和已核实的 BP 状态。"""
+    active = legacy_regression_state(user)
+    if not active:
+        return []
+    state, _ = active
+    fields = ('vs', 'return_login_time', 'receive_sign_index', 'last_update_receive_time',
+              'is_receive_gift', 'acc_num', 'return_last_offline_time')
+    page = {key: state.get(key, 0) for key in fields}
+    page['received_sign_list'] = list(state.get('received_sign_list', []))
+    page['gashapon_reward'] = [{'id': row['id'], 'residual_num': row.get('residual_num', 0)}
+                               for row in state.get('gashapon_reward', [])]
+    bp = state.get('bp', {})
+    page['bp'] = {'is_recharge': bp.get('is_recharge', 0),
+                  'bp_assignment': [{'id': row['id'], 'is_receive_reward': row.get('is_receive_reward', 0),
+                                     'is_receive_recharge_reward': row.get('is_receive_recharge_reward', 0)}
+                                    for row in bp.get('bp_assignment', [])]}
+    return [(62001, page)]
+
+
+def legacy_regression_request(user, command, request):
+    """整批校验旧版领奖；缺少扭蛋概率时明确拒绝且不扣款。"""
+    active = legacy_regression_state(user)
+    if not active:
+        return {'result': 3300}, False
+    state, version = active
+    if command == 62006:
+        times = request.get('times', 0)
+        if type(times) is not int or not 1 <= times <= 10:
+            raise ValueError('回归扭蛋次数须为 1 至 10')
+        raise ValueError('缺少旧版回归扭蛋概率，无法结算')
+    refresh_legacy_regression(state, version, int(time.time()))
+    if command == 62002:
+        index = request.get('index', 0)
+        if type(index) is not int or not 1 <= index <= state.get('receive_sign_index', 0):
+            raise ValueError('旧版回归签到尚未解锁')
+        if index in state.get('received_sign_list', []):
+            raise ValueError('旧版回归签到奖励已领取')
+        item, count = version['signs'][index - 1]['reward']
+        items = give_items(user, [{'id': item, 'num': count}])
+        state.setdefault('received_sign_list', []).append(index)
+    elif command == 62004:
+        if state.get('is_receive_gift', 0):
+            raise ValueError('旧版回归礼包已领取')
+        items = give_items(user, [{'id': item, 'num': count} for item, count in version['gift']])
+        state['is_receive_gift'] = 1
+    elif command == 62008:
+        submissions = request.get('bp_submit', [])
+        if not isinstance(submissions, list) or not submissions:
+            raise ValueError('旧版回归 BP 领奖列表为空')
+        bp = state.get('bp', {})
+        paid = bp.get('is_recharge', 0)
+        records = {row['id']: {'is_receive_reward': 0, 'is_receive_recharge_reward': 0, **row}
+                   for row in bp.get('bp_assignment', [])}
+        rewards, submitted = [], set()
+        for entry in submissions:
+            if not isinstance(entry, dict):
+                raise ValueError('旧版回归 BP 档位或领取类型无效')
+            task_id, receive_type = entry.get('id'), entry.get('receive_type')
+            task = next((row for row in version['bp'] if row['id'] == task_id), None)
+            if type(task_id) is not int or type(receive_type) is not int or not task or receive_type not in (1, 2):
+                raise ValueError('旧版回归 BP 档位或领取类型无效')
+            if (task_id, receive_type) in submitted:
+                raise ValueError('旧版回归 BP 领奖列表重复')
+            submitted.add((task_id, receive_type))
+            if state.get('acc_num', 0) < task['need'] or (receive_type == 2 and not paid):
+                raise ValueError('旧版回归 BP 未达门槛或未购买')
+            record = records.setdefault(task_id, {'id': task_id, 'is_receive_reward': 0, 'is_receive_recharge_reward': 0})
+            field = 'is_receive_reward' if receive_type == 1 else 'is_receive_recharge_reward'
+            if record.get(field, 0):
+                raise ValueError('旧版回归 BP 奖励已领取')
+            record[field] = 1
+            rewards.extend({'id': item, 'num': count} for item, count in task['reward' if receive_type == 1 else 'recharge_reward'])
+        items = give_items(user, rewards)
+        state['bp'] = {**bp, 'is_recharge': paid, 'bp_assignment': [records[key] for key in sorted(records)]}
+    else:
+        raise ValueError('未知旧版回归指令')
+    return {'result': 0, 'item_list': items}, True
+
+
+@lru_cache(maxsize=1)
+def regression_catalog():
+    """从新版回归配置取触发条件、签到、推荐活动和按等级降序排列的找回档位。"""
+    return read_client_data('''(function()
+        local cfg=require('ReturnCfg')[3001]
+        local versions=require('ReturnRecommendCfg')
+        local signs=require('SignCfg')
+        local supplies=require('ReturnRetrieveCfg')
+        local result={level=require('GameSetting').become_return_level.value[1],
+            trigger=cfg.trigger_time,retrieve=cfg.return_retrieve_task,signs={},versions={},supplies={}}
+        for _,id in ipairs(cfg.sign_id) do
+            table.insert(result.signs,{id=id,reward=signs[id].reward})
+        end
+        for _,id in ipairs(versions.all) do
+            table.insert(result.versions,{id=id,activity=versions[id].recommend_activity})
+        end
+        for _,id in ipairs(supplies.all) do
+            local row=supplies[id]
+            table.insert(result.supplies,{level=id,daily=row.dundun_supply,challenge=row.challenge_supply})
+        end
+        table.sort(result.supplies,function(left,right) return left.level>right.level end)
+        return result
+    end)()''')
+
+
+@lru_cache(maxsize=None)
+def regression_tasks(version: int) -> list[dict]:
+    """只加载回归通用任务和存档版本指定的推荐任务，隔离常驻玩法的历史进度。"""
+    return read_client_data('''(function()
+        local version=require('ReturnRecommendCfg')[__VERSION__]
+        local tasks,selected={},{}
+        for _,id in ipairs(version.recommend_task) do selected[id]=true end
+        local cfg,second=require('AssignmentCfg'),require('AssignmentCfg2')
+        for _,id in ipairs(cfg.all) do
+            local row=cfg[id] or second[id]
+            if row.type==207 or row.type==209 or row.type==210 or (row.type==211 and selected[id]) then
+                tasks[#tasks+1]={id=id,type=row.type,activity_id=row.activity_id,need=row.need,
+                    condition=row.condition,additional_parameter=row.additional_parameter,reward=row.reward}
+            end
+        end
+        table.sort(tasks,function(left,right) return left.id<right.id end)
+        return tasks
+    end)()'''.replace('__VERSION__', str(int(version))))
+
+
+def initialize_regression(user):
+    """恢复旧版登录日，并在普通签到覆盖上次进服日前判定新版回归。"""
+    now = int(time.time())
+    legacy = legacy_regression_state(user, now)
+    if legacy:
+        refresh_legacy_regression(*legacy, now)
+    state = user.get('regression')
+    today = business_day(now)
+    if state and now < state['end_timestamps']:
+        if today > state['last_day']:
+            state['last_day'] = today
+            state['sign_days'] = min(state['sign_days'] + 1, len(regression_catalog()['signs']))
+        return
+    previous = user.get('sign', {}).get('login_date')
+    if not previous:
+        return
+    try:
+        last = date.fromisoformat(previous)
+    except (TypeError, ValueError):
+        return
+    left = today - (last - date(1970, 1, 1)).days
+    if left <= 0:
+        return
+    catalog = regression_catalog()
+    first, repeat, duration = catalog['trigger']
+    level = user.get('level', 0)
+    if level < catalog['level'] or left < (repeat if state else first):
+        return
+    opened = {row['activity_id'] for row in build_available_activities() if row['state'] == 1}
+    version = max((row['id'] for row in catalog['versions'] if row['activity'] in opened), default=0)
+    if version:
+        saved = user.get('tasks', {})
+        for task in regression_tasks(version):
+            saved.pop(str(task['id']), None)
+        if state and state['return_vs_id'] != version:
+            for task in regression_tasks(state['return_vs_id']):
+                saved.pop(str(task['id']), None)
+        user['regression'] = {
+            'end_timestamps': (today + duration) * 86400 - (8 - refresh_hour()) * 3600,
+            'return_vs_id': version, 'return_level': level, 'left_day': left,
+            'last_day': today, 'sign_days': 1, 'received_sign_list': [], 'pic_sign': True,
+        }
+
+
+def active_regression(user, now=None):
+    """过期周期留作再次回归的依据，不能继续领取。"""
+    state = user.get('regression')
+    if state and (int(time.time()) if now is None else now) < state['end_timestamps']:
+        return state
+
+
+def advance_regression_tasks(user, condition, amount, parameter):
+    """仅累计当期发生的事件，无参数条件匹配同类事件，已领取任务不再写入。"""
+    state = active_regression(user)
+    if not state or amount <= 0:
+        return False
+    changed = False
+    for task in regression_tasks(state['return_vs_id']):
+        params = task['additional_parameter']
+        if task['condition'] != condition or (params and params[0] not in (0, parameter)):
+            continue
+        entry = user.setdefault('tasks', {}).setdefault(str(task['id']), {'progress': 0, 'complete_flag': 0})
+        if not entry['complete_flag'] and entry['progress'] < task['need']:
+            entry['progress'] = min(task['need'], entry['progress'] + amount)
+            changed = True
+    return changed
+
+
+def regression_pushes(user):
+    """分别下发旧版与新版回归，保留各自的签到编号和次数语义。"""
+    pushes = legacy_regression_pushes(user)
+    state = active_regression(user)
+    if not state:
+        return pushes
+    data = {key: state[key] for key in ('end_timestamps', 'return_vs_id', 'return_level',
+                                        'left_day', 'received_sign_list', 'pic_sign')}
+    data.update(receive_sign_index=state['sign_days'] - len(state['received_sign_list']),
+                mul_times=0, find_time=state.get('find_time', 0), open_draw_sign=False)
+    return pushes + [(62011, data), (62019, {'other_sign': False, 'draw_over_sign': False})]
+
+
+def retrieve_regression_items(user, state):
+    """按回归时的等级向下取档，整批发放日常和挑战物资后消耗一次资格。"""
+    remaining = state.get('find_time', 0)
+    if type(remaining) is not int or remaining <= 0:
+        raise ValueError('剩余找回次数不足')
+    level = state.get('return_level')
+    for row in regression_catalog()['supplies']:
+        if type(level) is int and level >= row['level']:
+            rewards = [{'id': item, 'num': count} for item, count in row['daily'] + row['challenge']]
+            items = give_items(user, rewards)
+            state['find_time'] = remaining - 1
+            return items
+    raise ValueError('回归等级没有对应的找回档位')
+
+
+def regression_request(user, command, request):
+    """按协议区分两代回归，返回应答与是否需要保存。"""
+    if command in (62002, 62004, 62006, 62008):
+        return legacy_regression_request(user, command, request)
+    if command not in (62012, 62016, 62020):
+        raise ValueError('未知回归指令')
+    state = active_regression(user)
+    if not state:
+        return {'result': 3300}, False
+    if command == 62020:
+        changed = state['pic_sign']
+        state['pic_sign'] = False
+        return {'result': 0}, changed
+    if command == 62016:
+        return {'result': 0, 'item_list': retrieve_regression_items(user, state)}, True
+    index = request.get('index', 0)
+    signs = regression_catalog()['signs']
+    if not 1 <= index <= min(state['sign_days'], len(signs)):
+        raise ValueError('回归签到尚未解锁')
+    entry = signs[index - 1]
+    if entry['id'] in state['received_sign_list']:
+        raise ValueError('回归签到奖励已领取')
+    item, count = entry['reward']
+    items = give_items(user, [{'id': item, 'num': count}])
+    state['received_sign_list'].append(entry['id'])
+    return {'result': 0, 'item_list': items}, True
