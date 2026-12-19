@@ -141,6 +141,45 @@ def mythic_period_state(user: dict, now: int | None = None) -> int:
     return cycle
 
 
+def mythic_open_difficulties(user: dict, final: bool) -> list[int]:
+    """页面与已读请求沿用同一解锁条件和客户端展示顺序。"""
+    from .challenge_data import challenge_catalog
+    rows = challenge_catalog()['final' if final else 'mythic']
+    if user.get('account_template') == 'normal' and not user.get('official_unlock'):
+        return [rows[0]['id']]
+    if final:
+        return [row['id'] for row in rows]
+    return [1001] + [row['id'] for row in reversed(rows)]
+
+
+def _mythic_seen_key(final: bool) -> str:
+    """普通与终末的难度编号有重叠，两页分别记录。"""
+    return 'mythic_final_seen_difficulties' if final else 'mythic_seen_difficulties'
+
+
+def mythic_has_new_difficulty(user: dict, unlocked: list[int], final: bool) -> bool:
+    """首次推送按当前目录建立基准，此后仅新开放的编号触发提示。"""
+    key = _mythic_seen_key(final)
+    if key not in user:
+        user[key] = unlocked.copy()
+        return False
+    seen = user[key]
+    return isinstance(seen, list) and any(i not in seen for i in unlocked)
+
+
+def read_mythic_difficulties(user: dict, final: bool) -> bool:
+    """只确认本页当前可选难度，替换列表以便保存失败时保留原会话。"""
+    key = _mythic_seen_key(final)
+    seen = user.get(key, [])
+    if not isinstance(seen, list):
+        raise ValueError('黑区难度已读记录无效')
+    added = [i for i in mythic_open_difficulties(user, final) if i not in seen]
+    if not added:
+        return False
+    user[key] = seen + added
+    return True
+
+
 def select_mythic_difficulty(user: dict, requested: int) -> None:
     """校验外层切档和领奖锁，清理非目标普通成绩并更新旧战斗失效代次。"""
     from .challenge_data import challenge_catalog
@@ -264,7 +303,7 @@ def mythic_final_push(user: dict, final: dict, difficulty_id: int, cycle: int,
     single_team = len(teams) == 1
     push = {
         'difficulty_id_can_choose': unlocked, 'now_difficulty': difficulty_id,
-        'is_new_difficulty': False,
+        'is_new_difficulty': mythic_has_new_difficulty(user, unlocked, final=True),
         'challenge_info': [
             {'team_id': 0 if single_team else index,
              'clear_state': int(all(stage in runs.get(str(index), {}).get('stages', [])

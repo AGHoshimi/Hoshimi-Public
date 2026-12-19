@@ -31,6 +31,10 @@ local out={state=s,pushes=arr(),rewards=arr(),costs=arr(),reply={result=0}}
 local r=s.run
 if r then
     for _,key in ipairs({'map','second_map','heroes','treasures','items','effects','queue','visits','options'}) do r[key]=arr(r[key]) end
+    -- 终点没有后继节点，恢复时仍把空列表写成 JSON 数组。
+    for _,route in ipairs({r.map,r.second_map}) do
+        for _,node in ipairs(route) do node.next_id_list=arr(node.next_id_list) end
+    end
     if r.pending then r.pending.param_list=arr(r.pending.param_list) end
     if r.shop then r.shop.param_list=arr(r.shop.param_list) end
     if r.event then r.event.opt_list=arr(r.event.opt_list) end

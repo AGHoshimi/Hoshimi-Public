@@ -86,12 +86,12 @@ def save_reserve(user: dict, command: int, request: dict) -> None:
 
 
 def save_battle_team(user: dict, common: dict, config: dict) -> None:
-    """普通编队随开战请求提交，按客户端关卡的容器配置保存。"""
+    """普通编队随开战提交，权钥增幅等多队玩法保留专属容器。"""
     configured = config.get('team_type') or []
     if len(configured) < 2 or configured[0] < 0 or configured[1] < 0:
         return
     # 专属多队玩法通过各自的 630xx 请求带队伍索引，不能用默认索引覆盖。
-    if common['type'] in (10, 100, 35, 1003, 67, 78, 15, 1006, 93):
+    if common['type'] in (10, 100, 27, 35, 41, 1003, 67, 78, 15, 1006, 93):
         return
     heroes = deepcopy(common['hero_list'])
     heroes.extend({'hero_id': 0, 'hero_type': 1, 'owner_id': 0} for _ in range(3-len(heroes)))

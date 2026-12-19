@@ -85,6 +85,9 @@ def grant_rewards(user: dict, rewards: list[dict]) -> None:
             if point_id:
                 point = user.setdefault('task_points', {}).setdefault(str(point_id), {'point': 0, 'claimed': []})
                 point['point'] += amount
+            if item == 35:
+                from .regression import advance_regression_tasks
+                advance_regression_tasks(user, 300, amount, item)
         else:
             cfg = reward_item(item)
             if cfg['type'] in (8, 21):
@@ -96,7 +99,9 @@ def grant_rewards(user: dict, rewards: list[dict]) -> None:
                     grant_trial_item(user, trial, int(time.time()))
                     continue
             if cfg['type'] in (2, 3):
-                hero_id = item if cfg['type'] == 2 else int(cfg['icon'])
+                hero_id = item if cfg['type'] == 2 else int(cfg.get('icon') or 0)
+                if hero_id <= 0:
+                    raise ValueError('角色碎片配置缺少有效角色编号')
                 hero = next((h for h in user.get('heroes', []) if h['id'] == hero_id), None)
                 if cfg['type'] == 2:
                     if not hero:
@@ -156,13 +161,18 @@ def grant_rewards(user: dict, rewards: list[dict]) -> None:
             saved[str(item)] = saved.get(str(item), 0) + amount
 
 
+def inventory_currencies(balances: dict) -> dict:
+    """按交易后的余额生成货币通知，无需构建装备和材料列表。"""
+    return {'last_fatigue_recover_time': 0,
+            'currency_list': [{'id': i, 'num': balances[i]} for i in NATIVE_CURRENCY_IDS]}
+
+
 def inventory_pushes(user: dict) -> list[tuple]:
     """结算后同步完整货币和材料库存，避免客户端余额停留在旧值。"""
     balances = build_currency_balances(user)
     materials = {i: balances[i] for i in MATERIAL_TOKEN_IDS}
     materials.update({int(i): n for i, n in user.get('materials', {}).items()})
-    result = [(15009, {'last_fatigue_recover_time': 0,
-                     'currency_list': [{'id': i, 'num': balances[i]} for i in NATIVE_CURRENCY_IDS]}),
+    result = [(15009, inventory_currencies(balances)),
             (17009, {'material_list': [{'id': i, 'num': n, 'time_valid': 0} for i, n in materials.items()]}),
             (13009, equipment_data(user))]
     if user.get('account_template') == 'normal':
@@ -175,7 +185,7 @@ def inventory_pushes(user: dict) -> list[tuple]:
 
 
 def spend_items(user: dict, costs: list[dict]) -> None:
-    """整批校验并扣除消耗，再记录各物品的实际消耗任务进度。"""
+    """整批校验扣费，优先核销邀约限时券，再记录实际消耗任务进度。"""
     from .task_progress import update_task_progress
 
     totals = {}
@@ -192,6 +202,9 @@ def spend_items(user: dict, costs: list[dict]) -> None:
         if item in balances:
             value = balances[item] - amount
             user.setdefault('currencies', {})[str(item)] = value
+            if item == 58:
+                from .invite_plot import spend_invite_tickets
+                spend_invite_tickets(user, amount)
             if item in core:
                 user[core[item]] = value
         else:

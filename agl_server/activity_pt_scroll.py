@@ -10,7 +10,12 @@ from .gameplay_protocol import read_client_data
 def activity_pt_scroll_catalog() -> dict:
     """读取轮盘关卡与随机池，按活动 ID 归组用于精确校验。"""
     return read_client_data('''(function()
-        local result={stages={},random={}}
+        local result={stages={},random={},tasks={},limit=require('GameSetting').activity_pt_roulette_task_times.value[1]}
+        local activities=require('ActivityPTScrollCfg')
+        for _,id in ipairs(activities.all) do
+            local row=activities[id]
+            result.tasks[row.activity_id]=row.task_activity_id
+        end
         local stages=require('ActivityPtRouletteStageCfg')
         for activity_id,stage_ids in pairs(stages.get_id_list_by_activity_id) do
             for _,stage_id in ipairs(stage_ids) do
@@ -21,7 +26,10 @@ def activity_pt_scroll_catalog() -> dict:
             end
         end
         local random=require('ActivityPtRouletteRandomCfg')
-        for _,pool_id in ipairs(random.all) do result.random[pool_id]=random[pool_id] end
+        for _,pool_id in ipairs(random.all) do
+            local pool=random[pool_id]
+            result.random[pool_id]={equip_suit_list=pool.equip_suit_list,random_affix_list=pool.random_affix_list}
+        end
         return result
     end)()''')
 
@@ -33,7 +41,7 @@ def _initial_activity_state(activity_id: int) -> dict:
         raise ValueError('轮盘活动配置不存在')
     roulette = next((row for row in stages if row['mode'] == 2 and row.get('roulette_id')), None)
     pools = activity_pt_scroll_catalog()['random']
-    pool_id = roulette['roulette_id'][0] if roulette else next(iter(pools), 0)
+    pool_id = roulette['roulette_id'][0] if roulette else 0
     pool = pools.get(str(pool_id), {})
     buff_id = next((row[1][0] for row in pool.get('random_affix_list', [])
                     if row[0] == 0 and row[1]), 0)
@@ -81,6 +89,72 @@ def validate_activity_pt_scroll_stage(user: dict, common: dict) -> dict:
         raise ValueError('轮盘活动关卡不匹配')
     activity_pt_scroll_state(user, activity_id)
     return stage
+
+
+def complete_activity_pt_scroll(user: dict, common: dict, cost_id: int, times: int) -> None:
+    """在手动和扫荡共用的胜利结算中登记关卡，仅体力关累计兑票次数。"""
+    activity_id = common['activity_id']
+    state = activity_pt_scroll_state(user, activity_id)
+    if cost_id == 4:
+        state['clear_times'] += times
+    if common['dest'] not in state['clear_stage_list']:
+        state['clear_stage_list'].append(common['dest'])
+    save_activity_pt_scroll_state(user, activity_id, state)
+
+
+def _saved_roulette(user: dict, activity_id: int) -> tuple[dict, dict]:
+    """只操作已进入的轮盘，按存档的当前池匹配所属票关。"""
+    states = user.get('activity_pt_scroll')
+    if not isinstance(states, dict) or not isinstance(states.get(str(activity_id)), dict):
+        raise ValueError('轮盘活动尚未进入')
+    state = activity_pt_scroll_state(user, activity_id)
+    for stage in activity_pt_scroll_catalog()['stages'][str(activity_id)]:
+        if stage['mode'] == 2 and state['index'] in stage['roulette_id']:
+            return state, stage
+    raise ValueError('轮盘随机池与活动不匹配')
+
+
+def select_activity_pt_scroll_suit(user: dict, activity_id: int, suit: int) -> bool:
+    """校验当前池的套装，替换独立的活动记录，避免保存失败时改写会话。"""
+    state, _ = _saved_roulette(user, activity_id)
+    pool = activity_pt_scroll_catalog()['random'].get(str(state['index']), {})
+    if suit not in pool.get('equip_suit_list', []):
+        raise ValueError('轮盘套装不可选')
+    if state['up_select'] == suit:
+        return False
+    state['up_select'] = suit
+    user['activity_pt_scroll'] = {**user['activity_pt_scroll'], str(activity_id): state}
+    return True
+
+
+def claim_activity_pt_scroll_tasks(user: dict, request: dict) -> dict:
+    """整批领取本期任务和可兑的全部票，客户端自行展示普通任务奖励。"""
+    from .battle_rewards import grant_rewards
+    from .gameplay_data import client_catalog
+    from .task_progress import claim_tasks
+    activity_id = request['activity_id']
+    state, stage = _saved_roulette(user, activity_id)
+    catalog = activity_pt_scroll_catalog()
+    times, ids = request['times'], request.get('assignment_id_list', [])
+    limit = catalog['limit']
+    if limit <= 0 or times != state['clear_times'] // limit or not (times or ids):
+        raise ValueError('轮盘可领取次数不匹配')
+    if ids:
+        task_activity = catalog['tasks'].get(str(activity_id))
+        valid = {row['id'] for row in client_catalog()['tasks'] if row['activity_id'] == task_activity}
+        if not task_activity or not valid.issuperset(ids):
+            raise ValueError('轮盘任务不属于本期活动')
+        claim_tasks(user, ids)
+    rewards = []
+    if times:
+        item_id, amount = stage['cost']
+        if item_id <= 0 or amount <= 0:
+            raise ValueError('轮盘票券配置无效')
+        rewards.append({'id': item_id, 'num': amount * times})
+        grant_rewards(user, rewards)
+        state['clear_times'] %= limit
+        save_activity_pt_scroll_state(user, activity_id, state)
+    return {'result': 0, 'reward_list': rewards}
 
 
 def activity_pt_scroll_pushes(user: dict) -> list[tuple]:

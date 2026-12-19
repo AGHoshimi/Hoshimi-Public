@@ -5,6 +5,7 @@ import time
 from .battle_rewards import grant_rewards, spend_items
 from .currency_data import build_currency_balances
 from .gameplay_protocol import lua_value, read_client_data
+from .resident_points import point_reward_history
 from .rogue_team_commands import COMMANDS
 from .rogue_team_events import EVENTS
 from .rogue_team_options import OPTIONS
@@ -17,6 +18,12 @@ ROGUE_COMMANDS = {88004, 88008, 88024, 88030, 88100, 88102, 88200, 88202, 88208,
 def _execute(user: dict, command, request: dict) -> dict:
     """在独立 Lua 表中执行共用规则，全部校验成功后才更新调用方副本。"""
     state = user.get('rogue_team', {})
+    claimed, valid = point_reward_history(user.get('resident', {}).get('point_rewards', []))
+    rewards, own_valid = point_reward_history(state.get('reward_list', []))
+    if command == 'claim' and not (valid and own_valid):
+        raise ValueError('积分领奖记录无效')
+    if not own_valid:
+        state = dict(state, reward_list=rewards)
     balances = build_currency_balances(user)
     template = read_client_data("(function() local c=require('RogueTeamCfg');return c["
                                 + str(int(state['template_id'])) + "] end)()" if state.get('template_id') else
@@ -25,7 +32,7 @@ def _execute(user: dict, command, request: dict) -> dict:
     context = {'now': int(time.time()), 'uid': user['uid'],
                'owned': [h['id'] for h in user.get('heroes', [])],
                'point': balances.get(template['point_item'], 0),
-               'claimed': user.get('resident', {}).get('point_rewards', []),
+               'claimed': claimed,
                'tech': balances.get(tech, user.get('materials', {}).get(str(tech), 0))}
     result = read_client_data(f'''(function()
         local function execute(state,context,command,request)
@@ -42,6 +49,8 @@ def _execute(user: dict, command, request: dict) -> dict:
         spend_items(user, result['costs'])
     if result['rewards']:
         grant_rewards(user, result['rewards'])
+    if not own_valid:
+        result['state']['reward_list'] = user['rogue_team']['reward_list']
     user['rogue_team'] = result['state']
     return result
 

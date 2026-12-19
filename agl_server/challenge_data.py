@@ -12,9 +12,9 @@ from .battle_progress import progress, tower_progress
 from .battle_rewards import spend_items, grant_rewards
 from .server_clock import business_day
 from .activity_periods import period_settings, period_window
-from .mythic_advance import (mythic_affix_pack, mythic_cycle, mythic_final_push,
-                             mythic_final_stage_list, mythic_final_teams, mythic_normal_push,
-                             mythic_period_state)
+from .mythic_advance import (mythic_affix_pack, mythic_final_push, mythic_final_stage_list,
+                             mythic_final_teams, mythic_has_new_difficulty, mythic_normal_push,
+                             mythic_open_difficulties, mythic_period_state)
 
 
 @lru_cache(maxsize=1)
@@ -410,6 +410,50 @@ def core_cycle_info() -> tuple[list, int, int, int]:
     return [row for row in rows if row['cycle'] == cycle], cycle, cycles[(index + 1) % len(cycles)], end
 
 
+def check_core_team(user: dict, common: dict, *, victory: bool) -> None:
+    """开战与首次胜利共用当期编队校验，只有胜利才按出战顺序追加占用。"""
+    from .battle_data import _resolve_battle_hero_id
+    rows, cycle, _, _ = core_cycle_info()
+    stage = next((row for row in rows if row['id'] == common['dest']), None)
+    if not stage:
+        raise ValueError('迭代校验关卡不属于本期')
+    boss = stage['boss_type']
+    locks = user.get('core_verification_locks', {}).get(str(cycle), {})
+    heroes = list(locks.get(str(boss), []))
+    other = locks.get(str(3 - boss), [])
+    for member in common['hero_list']:
+        if not member['hero_id']:
+            continue
+        hero = _resolve_battle_hero_id(member['hero_id'], member['hero_type'])
+        if not hero or hero in other:
+            raise ValueError('迭代校验角色无效或已被其他首领锁定')
+        if hero not in heroes:
+            heroes.append(hero)
+    if len(heroes) > 6:
+        raise ValueError('迭代校验单个首领最多锁定六名角色')
+    if victory:
+        state = user.setdefault('core_verification_locks', {})
+        state.setdefault(str(cycle), {})[str(boss)] = heroes
+
+
+def reset_core_challenge(user: dict, kind: int) -> None:
+    """只重置本期关卡或角色，并废止对应战报，避免旧战果恢复占用。"""
+    if kind not in (0, 1):
+        raise ValueError('迭代校验重置类型无效')
+    rows, cycle, _, _ = core_cycle_info()
+    key = str(cycle)
+    if kind == 0:
+        if user.get('core_verification_claimed', {}).get(key):
+            raise ValueError('已领取本期奖励，不能重置关卡')
+        records = user.get('battle_progress', {})
+        for row in rows:
+            records.pop(f"67:{row['id']}", None)
+    user.get('core_verification_locks', {}).pop(key, None)
+    battle = user.get('battle_session')
+    if battle and battle['common']['type'] == 67 and any(row['id'] == battle['common']['dest'] for row in rows):
+        battle['period_expired'] = True
+
+
 def core_reward_eligible(task: dict, cleared: dict[int, set[int]]) -> bool:
     """按条件类型区分周期最高难度和永久奖励要求的指定难度。"""
     params = task['params']
@@ -456,11 +500,14 @@ def claim_core_rewards(user: dict, reward_ids: list[int], rows: list, cycle: int
 
 
 def core_data(user: dict, period: tuple[list, int, int, int] | None = None) -> dict:
-    """按当前周期下发通关记录、刷新时间和已领奖励。"""
+    """按当前周期下发通关记录、首领占用、刷新时间和已领奖励。"""
     rows, cycle, next_cycle, end = core_cycle_info() if period is None else period
     state = user.get('core_verification_claimed', {})
+    locks = user.get('core_verification_locks', {}).get(str(cycle), {})
     return {'now_cycle': cycle, 'next_cycle': next_cycle,
             'refresh_timestamp': end, 'max_score_info': {},
+            'lock_list': [{'boss_type': boss, 'hero_list': locks[str(boss)]}
+                          for boss in (1, 2) if locks.get(str(boss))],
             'reward_list': sorted(set(state.get('0', [])) | set(state.get(str(cycle), []))),
             'stage_info': [{'id': row['id'], 'sign': 1,
                             'min_time': progress(user, 67, row['id'])['best_time'] * 1000}
@@ -475,13 +522,11 @@ def mythic_partition_stage(partition: int) -> int:
     return 3027000 + (difficulty - 1) * 3 + section
 
 
-def challenge_pushes(user: dict) -> list[tuple]:
-    """初始化挑战页面；深阱使用独立的层级及首领持久化状态。"""
-    from .abyss import abyss_data
+def mythic_pushes(user: dict) -> list[tuple]:
+    """生成黑区的五条页面推送，查询和切档无需初始化其他挑战。"""
     c = challenge_catalog()
     now = int(time.time())
-    mythic_period_state(user, now)
-    cycle = mythic_cycle(now)
+    cycle = mythic_period_state(user, now)
     page = int(user.get('mythic_page_difficulty', user.get('mythic_difficulty', 1)))
     try:
         final_id = int(user.get('mythic_final_difficulty', 1))
@@ -511,22 +556,32 @@ def challenge_pushes(user: dict) -> list[tuple]:
                              'main_partition': {'partition': x['main_partition'], 'stage_id': main_stage},
                              'sub_partition_list': [{'partition': id, 'stage_id': sub_ids[i]}
                                                     for i, id in enumerate(x['sub_partition_list'])]})
-    initial = user.get('account_template') == 'normal' and not user.get('official_unlock')
-    unlocked_mythic = ([c['mythic'][0]['id']] if initial else
-                       [1001] + [x['id'] for x in reversed(c['mythic'])])
-    unlocked_final = [c['final'][0]['id']] if initial else [x['id'] for x in c['final']]
+    unlocked_mythic = mythic_open_difficulties(user, final=False)
+    unlocked_final = mythic_open_difficulties(user, final=True)
+    return [
+        (44007, {'difficulty_list': difficulties, **mythic_affix_pack(cycle, now)}),
+        (44009, mythic_normal_push(user, page)),
+        (44019, {'open_difficulty_list': unlocked_mythic, 'difficulty': page,
+                 'is_new_difficulty': mythic_has_new_difficulty(user, unlocked_mythic, final=False)}),
+        (44021, mythic_final_stage_list(c['final'], cycle)),
+        (44023, mythic_final_push(user, final, final_id, cycle, unlocked_final)),
+    ]
+
+
+def challenge_pushes(user: dict) -> list[tuple]:
+    """初始化挑战页面，深阱使用独立的层级及首领持久化状态。"""
+    from .abyss import abyss_data
+    c = challenge_catalog()
+    mythic = mythic_pushes(user)
+    if not mythic:
+        return []
     return [
         (42001, enchantment_data(user)),
         *exploration_pushes(user),
         (35011, seizure_data(user)),
         (41001, tower_progress(user)),
         *boss_data(user),
-        (44007, {'difficulty_list': difficulties, **mythic_affix_pack(cycle, now)}),
-        (44009, mythic_normal_push(user, page)),
-        (44019, {'open_difficulty_list': unlocked_mythic,
-                 'difficulty': page, 'is_new_difficulty': False}),
-        (44021, mythic_final_stage_list(c['final'], cycle)),
-        (44023, mythic_final_push(user, final, final_id, cycle, unlocked_final)),
+        *mythic,
         (55001, abyss_data(user)),
         (75009, core_data(user)),
         (18001, polyhedron_data(user)),

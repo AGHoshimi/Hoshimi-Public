@@ -8,7 +8,7 @@ from .activity_periods import NEURAL_ACTIVITY_IDS, neural_period
 from .battle_rewards import grant_rewards
 from .gameplay_protocol import read_client_data
 
-NEURAL_COMMANDS = {89802, 89804, 89806}
+NEURAL_COMMANDS = {89802, 89804, 89806, 89808}
 
 
 @lru_cache(maxsize=4)
@@ -176,15 +176,19 @@ def settle_neural_battle(user: dict, battle: dict) -> int:
     return result
 
 
-def neural_request(user: dict, command: int, request: dict) -> dict:
-    """处理单队／单关／全部重置及原子领奖；重复与跨期请求一律拒绝。"""
+def neural_request(user: dict, command: int, request: dict) -> tuple[dict, bool]:
+    """校验期次后处理提示、重置或领奖，返回应答和是否需要保存。"""
     period = neural_period()
     if request['activity_id'] != period[0]:
         raise ValueError('神经矩阵期次无效')
     state = neural_state(user, period)
+    if command == 89808 and state['first_enter']:
+        return {'result': 0}, False
     state['first_enter'] = True
-    catalog = neural_catalog(state['activity_id'])
+    if command == 89808:
+        return {'result': 0}, True
     if command == 89804:
+        catalog = neural_catalog(state['activity_id'])
         identifiers = request['assignment_id']
         rewards = {row['task_id']: row for row in catalog['rewards']}
         if (not identifiers or len(set(identifiers)) != len(identifiers)
@@ -193,7 +197,7 @@ def neural_request(user: dict, command: int, request: dict) -> dict:
         gains = [{'id': item, 'num': count} for i in identifiers for item, count in rewards[i]['reward']]
         grant_rewards(user, gains)
         state['claimed'].extend(identifiers)
-        return {'result': 0, 'reward_list': gains}
+        return {'result': 0, 'reward_list': gains}, True
     stage = request['stage_id']
     if command == 89802:
         cfg = neural_stage(stage, period[0])
@@ -209,4 +213,4 @@ def neural_request(user: dict, command: int, request: dict) -> dict:
     else:
         raise ValueError('神经矩阵请求未实现')
     state['serial'] += 1
-    return {'result': 0}
+    return {'result': 0}, True

@@ -5,6 +5,21 @@ from functools import lru_cache
 from .gameplay_protocol import read_client_data
 
 
+def validate_timed_report(battle: dict, name: str) -> None:
+    """计时收集关卡的胜利战报必须带正耗时和一一对应的物品计数。"""
+    report = battle.get('reported')
+    if not report or report['result'] != 1:
+        return
+    info = report['info']
+    elapsed = info.get('2')
+    ids, counts = info.get('12', []), info.get('13', [])
+    if (type(elapsed) is not int or not 0 < elapsed <= 0xffffffff
+            or not isinstance(ids, list) or not isinstance(counts, list) or len(ids) != len(counts)
+            or any(type(value) is not int or not 0 <= value <= 0xffffffff for value in ids + counts)
+            or len(set(ids)) != len(ids)):
+        raise ValueError(f'{name}战报计时或物品统计无效')
+
+
 def progress(user: dict, stage_type: int, stage_id: int) -> dict:
     """读取指定玩法的实际次数、星数和最短耗时。"""
     return user.get('battle_progress', {}).get(f'{stage_type}:{stage_id}', {})
@@ -22,9 +37,9 @@ def stage_progress(user: dict, stage_type: int, stage_ids: list, unlocked: bool 
 
 @lru_cache(maxsize=1)
 def progress_catalog() -> dict:
-    """读取角色归属、历战章节和主线各关的有效星级条件。"""
-    return read_client_data('''(function()
-        local r={hero_teach={},tower={},story={},trial_heroes={}}
+    """读取角色归属、历战章节、无活动编号的支线关卡和主线星级条件。"""
+    catalog = read_client_data('''(function()
+        local r={hero_teach={},tower={},story={},trial_heroes={},standalone_subplots={}}
         local c=require('BattleHeroTeachStageCfg')
         for _,id in ipairs(c.all) do r.hero_teach[#r.hero_teach+1]=c[id] end
         -- 试用关与角色研习关的归属，供 3-3 等入口的“已体验”判断使用。
@@ -40,9 +55,18 @@ def progress_catalog() -> dict:
         end
         c=require('ChapterCfg')
         local stages=require('BattleChapterStageCfg')
+        local subplots=require('BattleActivityStoryStageCfg')
         local seen={}
         for _,id in ipairs(c.all) do
             if c[id].type==7 then r.tower[#r.tower+1]=c[id] end
+            if c[id].type==601 and c[id].activity_id==0 then
+                for _,stage in ipairs(c[id].section_id_list) do
+                    local cfg=subplots[stage]
+                    if cfg then
+                        r.standalone_subplots[#r.standalone_subplots+1]={id=stage,next_ids=cfg.next_unlock_id_list}
+                    end
+                end
+            end
             if c[id].type==1 then
                 for _,stage in ipairs(c[id].section_id_list) do
                     if not seen[stage] then
@@ -55,31 +79,46 @@ def progress_catalog() -> dict:
         end
         return r
     end)()''')
+    catalog['standalone_subplots'] = {row['id']: row.get('next_ids') or []
+                                      for row in catalog['standalone_subplots']}
+    return catalog
 
 
 def story_progress(user: dict) -> dict:
-    """恢复剧情星级及活动、联合特勤真实通关记录，供客户端判断扫荡资格。
+    """恢复真实通关记录，常驻支线的后继关卡仅下发零次解锁行，不写入存档。
 
     客户端按 ``clear_times`` 决定主线关卡显示的体力消耗：未通关显示配置消耗，
-    通关后显示 0。普通账号只给无体力消耗的剧情节点保留入口解锁种子，战斗关卡
-    回传真实首通状态，避免显示 0 却实际扣体力；模板账号维持全解锁。
+    通关后显示 0。普通账号的战斗关和决定出游结局的免费剧情按实际进度显示，
+    其余免费节点保留入口解锁种子；模板账号维持全解锁。
     """
+    from .skuld_travel import travel_catalog
+    travel = travel_catalog()
+    actual = {travel['destroy'], travel['reveal'], travel['final']}
     stages = {cfg['id']: cfg for cfg in progress_catalog()['story']}
     initial = user.get('account_template') == 'normal'
     rows = stage_progress(user, 1, list(stages))
     for row in rows:
         cfg = stages[row['id']]
         cost = cfg['cost']
-        seed = int((cost[1] if isinstance(cost, list) else cost) == 0) if initial else 1
+        free = (cost[1] if isinstance(cost, list) else cost) == 0
+        seed = int(not initial or (free and row['id'] not in actual))
         row['clear_times'] = max(seed, row['clear_times'])
         row['star_list'] = [int(i <= cfg['star_count'] and (not initial or row['star_list'][i - 1]))
                             for i in (1, 2, 3)]
-    for key, saved in user.get('battle_progress', {}).items():
+    subplots = progress_catalog()['standalone_subplots']
+    unlocked = {}
+    records = user.get('battle_progress', {})
+    for key, saved in records.items():
         kind, stage_id = map(int, key.split(':'))
         # 601 与联合特勤 8 需要回传真实通关次数，客户端据此解锁扫荡。
         if kind in (8, 601):
             rows.append({'id': stage_id, 'clear_times': saved['clear_times'],
                          'star_list': [int(i in saved.get('stars', [])) for i in (1, 2, 3)]})
+        if kind == 601 and stage_id in subplots and saved['clear_times'] > 0:
+            for target in subplots[stage_id]:
+                if target in subplots and f'601:{target}' not in records:
+                    unlocked[target] = {'id': target, 'clear_times': 0, 'star_list': [0, 0, 0]}
+    rows.extend(unlocked.values())
     return {'user_chapter_list': rows}
 
 

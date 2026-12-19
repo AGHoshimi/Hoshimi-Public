@@ -1,5 +1,5 @@
 from .challenge_data import (boss_activity_options, boss_area, boss_data,
-                            challenge_catalog, challenge_pushes)
+                            challenge_catalog, core_data)
 from .polyhedron_game import normalize_data, polyhedron_catalog, polyhedron_data
 
 
@@ -18,8 +18,12 @@ def _remove_progress(user: dict, kind: int, stages) -> None:
 
 
 def _reset_core(user: dict) -> None:
-    """重置迭代校验当前配置内所有关卡的通关与用时记录。"""
+    """清空各期关卡和角色占用，让重置前的战斗失效。"""
     _remove_progress(user, 67, _core_stage_ids())
+    user.pop('core_verification_locks', None)
+    battle = user.get('battle_session')
+    if battle and battle['common']['type'] == 67:
+        battle['period_expired'] = True
 
 
 def _switch_dream_boss(user: dict, area_id=None, group_id=None) -> str:
@@ -86,7 +90,7 @@ def activity_pushes(user: dict, activity: str) -> list[tuple]:
         from .neural_matrix import neural_data, neural_state
         return [(89801, neural_data(user)), (89811, {'score': neural_state(user)['last_score']})]
     if activity == 'core':
-        return [(command, payload) for command, payload in challenge_pushes(user) if command == 75009]
+        return [(75009, core_data(user))]
     raise ValueError('活动类型无效')
 
 
