@@ -1,12 +1,37 @@
 """服务端公告与附件邮件，领取状态和库存同次保存。"""
 
 from copy import deepcopy
+from functools import lru_cache
 import time
 
 from . import user_storage
+from .gameplay_protocol import read_client_data
 from .item_catalog import validate_rewards, give_items
 
 MAIL_COMMANDS = {30002, 30004, 30006, 30008, 30014, 30020, 30022}
+
+
+@lru_cache(maxsize=1)
+def _letter_ids() -> frozenset[int]:
+    """特殊信件的编号与普通邮件实例编号相互独立。"""
+    return frozenset(read_client_data("require('MailSpecialLetterCfg').all"))
+
+
+def special_letters(user: dict) -> list[dict]:
+    """按投递顺序恢复当前客户端能显示的信件，不从配置表补发历史邮件。"""
+    return [{'id': row['id'], 'is_viewed': row.get('is_viewed') == 1}
+            for row in user.get('special_letters', []) if row['id'] in _letter_ids()]
+
+
+def read_special_letter(user: dict, letter_id: int) -> bool:
+    """只确认已投递的信件，保留未识别的旧记录和独立的附件领取状态。"""
+    letters = user.get('special_letters', [])
+    if letter_id not in _letter_ids() or not any(row['id'] == letter_id for row in letters):
+        raise ValueError('特殊信件不存在')
+    if all(row.get('is_viewed') == 1 for row in letters if row['id'] == letter_id):
+        return False
+    user['special_letters'] = [dict(row, is_viewed=True) if row['id'] == letter_id else row for row in letters]
+    return True
 
 
 def active_mails(user):
@@ -89,6 +114,25 @@ def text_value(value, name, limit):
     return value.strip()
 
 
+def check_mail_delivery(user, rewards):
+    """投递前核对邮箱容量，并在独立副本中预检附件能否领取。"""
+    if len(active_mails(user)) >= 500:
+        raise ValueError(f"账号 {user['uid']} 的邮箱已满")
+    if rewards:
+        give_items(deepcopy(user), rewards)
+
+
+def append_mail(user, title, content, sender, rewards, now, days=30):
+    """将已预检邮件追加到独立列表，交给调用方连同业务状态一起保存。"""
+    mails = user.get('mails', [])
+    mail_id = max(user.get('next_mail_id', 1), max((m['id'] for m in mails), default=0) + 1)
+    mail = {'id': mail_id, 'date': now, 'title': title, 'content': content,
+            'sender': sender, 'rewards': deepcopy(rewards), 'expires': now + days * 86400,
+            'read': False, 'claimed': False, 'collected': 0}
+    user['mails'] = [*mails, mail]
+    user['next_mail_id'] = mail_id + 1
+
+
 def send_mail(manager, uid, values):
     """为单账号或全部现有账号生成邮件，每个账号独立原子保存。"""
     title = text_value(values.get('title'), '标题', 100)
@@ -104,17 +148,10 @@ def send_mail(manager, uid, values):
         if not users or any(u is None for u in users):
             raise ValueError('账号不存在')
         for user in users:
-            if len(active_mails(user)) >= 500:
-                raise ValueError(f"账号 {user['uid']} 的邮箱已满")
-            if rewards:
-                give_items(deepcopy(user), rewards)
+            check_mail_delivery(user, rewards)
         now = int(time.time())
         for user in users:
-            mail_id = max(user.get('next_mail_id', 1), max((m['id'] for m in user.get('mails', [])), default=0) + 1)
-            user.setdefault('mails', []).append({'id': mail_id, 'date': now, 'title': title, 'content': content,
-                'sender': sender, 'rewards': deepcopy(rewards), 'expires': now + days * 86400,
-                'read': False, 'claimed': False, 'collected': 0})
-            user['next_mail_id'] = mail_id + 1
+            append_mail(user, title, content, sender, rewards, now, days)
             manager.save_user(user)
         return ids
 
