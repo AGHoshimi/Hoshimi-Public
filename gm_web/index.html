@@ -3,11 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>AGL · GM 管理</title>
   <link rel="stylesheet" href="/gm/style.css">
   <script defer src="/gm/app.js"></script>
 </head>
 <body>
+<a href="#main-content" class="skip-link">跳至主内容</a>
 <div class="container">
   <svg class="icon-defs" width="0" height="0" aria-hidden="true">
     <defs>
@@ -47,68 +49,79 @@
         <path d="M12 4a8 8 0 0 1 8 8M12 20a8 8 0 0 1-8-8"></path>
         <path d="M4.9 7.5a10 10 0 0 1 0 9M19.1 7.5a10 10 0 0 0 0 9"></path>
       </symbol>
+      <symbol id="icon-diagnostics" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+        <path d="M3.27 6.96 12 12.01l8.73-5.05M12 22.08V12"></path>
+      </symbol>
+      <symbol id="icon-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+        <path d="M21 3v6h-6"></path>
+      </symbol>
     </defs>
   </svg>
   <aside class="sidebar">
     <div class="sidebar-header">
-      <div class="logo">AGL</div>
-      <h1 class="sidebar-title">GM 管理</h1>
+      <div class="brand-mark" aria-hidden="true">AGL</div>
+      <div class="brand-text">
+        <h1 class="sidebar-title">GM 管理</h1>
+        <p class="sidebar-subtitle">服务端控制台</p>
+      </div>
     </div>
     <nav class="nav-menu" aria-label="管理功能">
-      <button type="button" class="nav-item active" data-tab="overview">
+      <button type="button" class="nav-item active" data-tab="overview" aria-pressed="true">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-account"></use></svg>
         <span class="nav-text">账号数据</span>
       </button>
-      <button type="button" class="nav-item" data-tab="commands">
+      <button type="button" class="nav-item" data-tab="commands" aria-pressed="false">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-command"></use></svg>
         <span class="nav-text">GM 指令</span>
       </button>
-      <button type="button" class="nav-item" data-tab="items">
+      <button type="button" class="nav-item" data-tab="items" aria-pressed="false">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-item"></use></svg>
         <span class="nav-text">物品查阅</span>
       </button>
-      <button type="button" class="nav-item" data-tab="progress">
+      <button type="button" class="nav-item" data-tab="progress" aria-pressed="false">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-progress"></use></svg>
         <span class="nav-text">养成进度</span>
       </button>
-      <button type="button" class="nav-item" data-tab="backups">
+      <button type="button" class="nav-item" data-tab="backups" aria-pressed="false">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-backup"></use></svg>
         <span class="nav-text">存档备份</span>
       </button>
-      <button type="button" class="nav-item" data-tab="mail">
+      <button type="button" class="nav-item" data-tab="mail" aria-pressed="false">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-mail"></use></svg>
         <span class="nav-text">邮件</span>
       </button>
-      <button type="button" class="nav-item" data-tab="notices">
+      <button type="button" class="nav-item" data-tab="notices" aria-pressed="false">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-notice"></use></svg>
         <span class="nav-text">公告</span>
       </button>
-      <button type="button" class="nav-item" data-tab="audit">
+      <button type="button" class="nav-item" data-tab="audit" aria-pressed="false">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-audit"></use></svg>
         <span class="nav-text">操作记录</span>
       </button>
-      <button type="button" class="nav-item" data-tab="protocols">
+      <button type="button" class="nav-item" data-tab="protocols" aria-pressed="false">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-protocol"></use></svg>
         <span class="nav-text">协议覆盖</span>
       </button>
-      <button type="button" class="nav-item" data-tab="diagnostics">
-        <svg class="nav-icon" aria-hidden="true"><use href="#icon-audit"></use></svg>
+      <button type="button" class="nav-item" data-tab="diagnostics" aria-pressed="false">
+        <svg class="nav-icon" aria-hidden="true"><use href="#icon-diagnostics"></use></svg>
         <span class="nav-text">诊断包</span>
       </button>
     </nav>
   </aside>
 
-  <main class="main-content">
+  <main id="main-content" class="main-content" tabindex="-1">
     <header class="top-bar">
       <div class="account-selector">
-        <label class="selector-label">当前账号</label>
+        <label class="selector-label" for="account">当前账号</label>
         <select id="account" class="account-select"></select>
       </div>
       <div class="account-info">
         <p id="summary" class="account-summary"></p>
       </div>
       <button id="refresh" class="btn-refresh" type="button">
-        <span class="refresh-icon">↻</span>
+        <svg class="refresh-icon" aria-hidden="true"><use href="#icon-refresh"></use></svg>
         刷新数据
       </button>
     </header>
@@ -117,12 +130,14 @@
 
     <section id="overview" class="panel">
       <div class="panel-header">
-        <h2 class="panel-title">账号数据</h2>
-        <p class="panel-desc">余额、库存、角色、编队、任务和关卡记录均读取当前存档</p>
+        <div class="panel-heading">
+          <h2 class="panel-title">账号数据</h2>
+          <p class="panel-desc">余额、库存、角色、编队、任务和关卡记录均读取当前存档</p>
+        </div>
       </div>
       <div class="panel-body">
         <div class="field-selector">
-          <label class="field-label">
+          <label class="field-label" for="data-field">
             数据类别
             <select id="data-field" class="field-select">
               <option value="currencies">全部货币</option>
@@ -144,11 +159,11 @@
           <div class="reset-actions">
             <button type="button" class="btn-secondary" data-activity-reset="core">重置迭代校验</button>
             <div class="activity-switch">
-              <label class="field-label">
+              <label class="field-label" for="dream-area">
                 梦境周期
                 <select id="dream-area" class="field-select"></select>
               </label>
-              <label class="field-label">
+              <label class="field-label" for="dream-boss">
                 切换 BOSS
                 <select id="dream-boss" class="field-select"></select>
               </label>
@@ -158,29 +173,37 @@
           </div>
         </div>
         <form id="period-form" class="period-form">
-          <h3 class="reference-title">全服刷新周期</h3>
-          <p class="panel-desc">单位为小时（1–8760）。仅更改的玩法重新计时，不立即清空进度；到期重置当期进度与领奖记录，保留永久成长。</p>
-          <label class="field-label">梦境再构<input name="dream" type="number" min="1" max="8760" required class="form-input"></label>
-          <label class="field-label">迭代校验<input name="core" type="number" min="1" max="8760" required class="form-input"></label>
-          <label class="field-label">多维变量<input name="polyhedron" type="number" min="1" max="8760" required class="form-input"></label>
-          <label class="field-label">神经矩阵·并发序列<input name="neural" type="number" min="1" max="8760" required class="form-input"></label>
-          <p id="period-next" class="panel-desc"></p>
-          <button type="submit" class="btn-primary">保存全服周期</button>
+          <div class="period-header">
+            <h3 class="reference-title">全服刷新周期</h3>
+            <p class="panel-desc">单位为小时（1–8760）。仅更改的玩法重新计时，不立即清空进度；到期重置当期进度与领奖记录，保留永久成长。</p>
+          </div>
+          <div class="period-grid">
+            <label class="field-label" for="period-dream">梦境再构<input id="period-dream" name="dream" type="number" min="1" max="8760" required class="form-input"></label>
+            <label class="field-label" for="period-core">迭代校验<input id="period-core" name="core" type="number" min="1" max="8760" required class="form-input"></label>
+            <label class="field-label" for="period-polyhedron">多维变量<input id="period-polyhedron" name="polyhedron" type="number" min="1" max="8760" required class="form-input"></label>
+            <label class="field-label" for="period-neural">神经矩阵·并发序列<input id="period-neural" name="neural" type="number" min="1" max="8760" required class="form-input"></label>
+          </div>
+          <p id="period-next" class="period-next"></p>
+          <div class="form-actions">
+            <button type="submit" class="btn-primary">保存全服周期</button>
+          </div>
         </form>
       </div>
     </section>
 
     <section id="commands" class="panel" hidden>
       <div class="panel-header">
-        <h2 class="panel-title">GM 指令</h2>
-        <p class="panel-desc">设置类指令直接设为目标值,give 指令增加库存。成功后立即保存并同步在线客户端</p>
+        <div class="panel-heading">
+          <h2 class="panel-title">GM 指令</h2>
+          <p class="panel-desc">设置类指令直接设为目标值，give 指令增加库存。成功后立即保存并同步在线客户端</p>
+        </div>
       </div>
       <div class="panel-body">
         <form id="command-form" class="command-form">
           <div class="form-group">
-            <label class="form-label">指令</label>
+            <label class="form-label" for="command-input">指令</label>
             <div class="input-group">
-              <input name="command" class="form-input" placeholder="/give 1 100" required maxlength="200">
+              <input id="command-input" name="command" class="form-input" placeholder="/give 1 100" required maxlength="200">
               <button type="submit" class="btn-primary">执行指令</button>
             </div>
           </div>
@@ -223,13 +246,15 @@
 
     <section id="items" class="panel" hidden>
       <div class="panel-header">
-        <h2 class="panel-title">物品查阅</h2>
+        <div class="panel-heading">
+          <h2 class="panel-title">物品查阅</h2>
+        </div>
         <a href="/gm/api/items.csv" download="ITEM_IDS.csv" class="btn-link">下载完整 CSV</a>
       </div>
       <div class="panel-body">
         <form id="search-form" class="search-form">
           <div class="form-group">
-            <label class="form-label">编号、名称或类型</label>
+            <label class="form-label" for="item-search">编号、名称或类型</label>
             <div class="input-group">
               <input id="item-search" class="form-input" placeholder="如:移转之花、头像、31">
               <button type="submit" class="btn-primary">查询</button>
@@ -237,14 +262,14 @@
           </div>
         </form>
         <p id="item-total" class="item-total"></p>
-        <div class="table-container">
+        <div class="table-container" tabindex="0" role="region" aria-label="物品查询结果">
           <table class="data-table">
             <thead>
               <tr>
-                <th>ID</th>
-                <th>名称</th>
-                <th>类型</th>
-                <th>说明</th>
+                <th scope="col">ID</th>
+                <th scope="col">名称</th>
+                <th scope="col">类型</th>
+                <th scope="col">说明</th>
               </tr>
             </thead>
             <tbody id="item-rows"></tbody>
@@ -260,40 +285,44 @@
 
     <section id="mail" class="panel" hidden>
       <div class="panel-header">
-        <h2 class="panel-title">发送邮件</h2>
+        <div class="panel-heading">
+          <h2 class="panel-title">发送邮件</h2>
+        </div>
       </div>
       <div class="panel-body">
         <form id="mail-form" class="standard-form">
           <div class="form-group">
-            <label class="form-label">收件范围</label>
-            <select name="scope" class="form-select">
+            <label class="form-label" for="mail-scope">收件范围</label>
+            <select id="mail-scope" name="scope" class="form-select">
               <option value="current">当前账号</option>
               <option value="all">全部现有账号</option>
             </select>
           </div>
           <div class="form-group">
-            <label class="form-label">标题</label>
-            <input name="title" class="form-input" required maxlength="100">
+            <label class="form-label" for="mail-title">标题</label>
+            <input id="mail-title" name="title" class="form-input" required maxlength="100">
           </div>
           <div class="form-group">
-            <label class="form-label">正文</label>
-            <textarea name="content" class="form-textarea" required maxlength="20000" rows="5"></textarea>
+            <label class="form-label" for="mail-content">正文</label>
+            <textarea id="mail-content" name="content" class="form-textarea" required maxlength="20000" rows="5"></textarea>
           </div>
           <div class="form-row">
             <div class="form-group">
-              <label class="form-label">发件人</label>
-              <input name="sender" class="form-input" value="GM系统" required maxlength="100">
+              <label class="form-label" for="mail-sender">发件人</label>
+              <input id="mail-sender" name="sender" class="form-input" value="GM系统" required maxlength="100">
             </div>
             <div class="form-group">
-              <label class="form-label">有效期(天)</label>
-              <input name="days" class="form-input" type="number" min="1" max="3650" value="30" required>
+              <label class="form-label" for="mail-days">有效期(天)</label>
+              <input id="mail-days" name="days" class="form-input" type="number" min="1" max="3650" value="30" required>
             </div>
           </div>
           <div class="form-group">
-            <label class="form-label">附件(每行填写:物品ID 数量,可留空)</label>
-            <textarea name="rewards" class="form-textarea" rows="3" placeholder="1 100&#10;2 5000"></textarea>
+            <label class="form-label" for="mail-rewards">附件(每行填写:物品ID 数量,可留空)</label>
+            <textarea id="mail-rewards" name="rewards" class="form-textarea" rows="3" placeholder="1 100&#10;2 5000"></textarea>
           </div>
-          <button type="submit" class="btn-primary">发送邮件</button>
+          <div class="form-actions">
+            <button type="submit" class="btn-primary">发送邮件</button>
+          </div>
         </form>
         <div class="mail-preview">
           <h3 class="preview-title">当前账号邮件</h3>
@@ -304,37 +333,39 @@
 
     <section id="notices" class="panel" hidden>
       <div class="panel-header">
-        <h2 class="panel-title">公告管理</h2>
+        <div class="panel-heading">
+          <h2 class="panel-title">公告管理</h2>
+        </div>
       </div>
       <div class="panel-body">
         <form id="notice-form" class="standard-form">
           <input name="id" type="hidden" value="0">
           <div class="form-row">
             <div class="form-group">
-              <label class="form-label">类型</label>
-              <select name="type" class="form-select">
+              <label class="form-label" for="notice-type">类型</label>
+              <select id="notice-type" name="type" class="form-select">
                 <option value="101">公告</option>
                 <option value="102">活动</option>
                 <option value="104">系统通知</option>
               </select>
             </div>
             <div class="form-group">
-              <label class="form-label">标题</label>
-              <input name="title" class="form-input" required maxlength="100">
+              <label class="form-label" for="notice-title">标题</label>
+              <input id="notice-title" name="title" class="form-input" required maxlength="100">
             </div>
           </div>
           <div class="form-group">
-            <label class="form-label">正文</label>
-            <textarea name="content" class="form-textarea" required maxlength="20000" rows="5"></textarea>
+            <label class="form-label" for="notice-content">正文</label>
+            <textarea id="notice-content" name="content" class="form-textarea" required maxlength="20000" rows="5"></textarea>
           </div>
           <div class="form-row">
             <div class="form-group">
-              <label class="form-label">开始时间</label>
-              <input name="start" class="form-input" type="datetime-local" required>
+              <label class="form-label" for="notice-start">开始时间</label>
+              <input id="notice-start" name="start" class="form-input" type="datetime-local" required>
             </div>
             <div class="form-group">
-              <label class="form-label">结束时间</label>
-              <input name="end" class="form-input" type="datetime-local" required>
+              <label class="form-label" for="notice-end">结束时间</label>
+              <input id="notice-end" name="end" class="form-input" type="datetime-local" required>
             </div>
           </div>
           <div class="form-actions">
@@ -351,17 +382,19 @@
 
     <section id="audit" class="panel" hidden>
       <div class="panel-header">
-        <h2 class="panel-title">操作记录</h2>
+        <div class="panel-heading">
+          <h2 class="panel-title">操作记录</h2>
+        </div>
       </div>
       <div class="panel-body">
-        <div class="table-container">
+        <div class="table-container" tabindex="0" role="region" aria-label="操作记录表">
           <table class="data-table">
             <thead>
               <tr>
-                <th>时间</th>
-                <th>操作</th>
-                <th>UID</th>
-                <th>内容</th>
+                <th scope="col">时间</th>
+                <th scope="col">操作</th>
+                <th scope="col">UID</th>
+                <th scope="col">内容</th>
               </tr>
             </thead>
             <tbody id="audit-rows"></tbody>
@@ -372,8 +405,10 @@
 
     <section id="progress" class="panel" hidden>
       <div class="panel-header">
-        <h2 class="panel-title">养成进度</h2>
-        <p class="panel-desc">常驻玩法与主要养成的当前存档摘要，切换账号后自动重读</p>
+        <div class="panel-heading">
+          <h2 class="panel-title">养成进度</h2>
+          <p class="panel-desc">常驻玩法与主要养成的当前存档摘要，切换账号后自动重读</p>
+        </div>
       </div>
       <div class="panel-body">
         <div class="metric-row" id="progress-metrics"></div>
@@ -383,8 +418,10 @@
 
     <section id="backups" class="panel" hidden>
       <div class="panel-header">
-        <h2 class="panel-title">存档备份</h2>
-        <p class="panel-desc">回滚会先自动备份当前状态，恢复后立即同步在线客户端</p>
+        <div class="panel-heading">
+          <h2 class="panel-title">存档备份</h2>
+          <p class="panel-desc">回滚会先自动备份当前状态，恢复后立即同步在线客户端</p>
+        </div>
       </div>
       <div class="panel-body">
         <form id="backup-form" class="standard-form">
@@ -398,16 +435,16 @@
         </form>
         <div class="notice-list-container">
           <h3 class="list-title">历史备份</h3>
-          <div class="table-container">
+          <div class="table-container" tabindex="0" role="region" aria-label="历史备份列表">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>时间</th>
-                  <th>备注</th>
-                  <th>昵称</th>
-                  <th>等级</th>
-                  <th>大小</th>
-                  <th>操作</th>
+                  <th scope="col">时间</th>
+                  <th scope="col">备注</th>
+                  <th scope="col">昵称</th>
+                  <th scope="col">等级</th>
+                  <th scope="col">大小</th>
+                  <th scope="col">操作</th>
                 </tr>
               </thead>
               <tbody id="backup-rows"></tbody>
@@ -419,19 +456,21 @@
 
     <section id="protocols" class="panel" hidden>
       <div class="panel-header">
-        <h2 class="panel-title">协议覆盖</h2>
-        <p class="panel-desc">兜底应答表示客户端请求过但本服没有业务实现，命中次数跨重启累计</p>
+        <div class="panel-heading">
+          <h2 class="panel-title">协议覆盖</h2>
+          <p class="panel-desc">兜底应答表示客户端请求过但本服没有业务实现，命中次数跨重启累计</p>
+        </div>
       </div>
       <div class="panel-body">
         <div class="metric-row" id="protocol-metrics"></div>
         <h3 class="list-title">兜底应答明细</h3>
-        <div class="table-container">
+        <div class="table-container" tabindex="0" role="region" aria-label="兜底应答明细表">
           <table class="data-table">
             <thead>
               <tr>
-                <th>CS 协议</th>
-                <th>命中次数</th>
-                <th>最近命中</th>
+                <th scope="col">CS 协议</th>
+                <th scope="col">命中次数</th>
+                <th scope="col">最近命中</th>
               </tr>
             </thead>
             <tbody id="protocol-rows"></tbody>
@@ -441,8 +480,10 @@
     </section>
     <section id="diagnostics" class="panel" hidden>
       <div class="panel-header">
-        <h2 class="panel-title">诊断包</h2>
-        <p class="panel-desc">收集版本、配置摘要、协议兜底累计快照，以及服务端、HOOK 客户端采集和游戏 CrashSightLog 日志。HOOK 包含事件、会话摘要、Unity 日志与标准输出/错误。</p>
+        <div class="panel-heading">
+          <h2 class="panel-title">诊断包</h2>
+          <p class="panel-desc">收集版本、配置摘要、协议兜底累计快照，以及服务端、HOOK 客户端采集和游戏 CrashSightLog 日志。HOOK 包含事件、会话摘要、Unity 日志与标准输出/错误。</p>
+        </div>
       </div>
       <div class="panel-body">
         <form id="diagnostic-form" class="standard-form">
@@ -464,11 +505,13 @@
         <p id="diagnostic-warnings" class="panel-desc" role="status"></p>
         <div class="form-group">
           <label class="form-label" for="diagnostic-file">包内文件与日志内容</label>
-          <select id="diagnostic-file" class="form-input" disabled></select>
+          <select id="diagnostic-file" class="form-select" disabled></select>
         </div>
         <pre id="diagnostic-content" class="data-display"></pre>
-        <p class="panel-desc">HOOK 事件按记录时间筛选；摘要和无逐行时间的原始日志按会话时间范围收集，可能包含范围外内容。空文件也会保留，运行中的日志仅保存本次预览的快照。</p>
-        <p class="panel-desc">预览有效期为 10 分钟；重新生成会替换上一份。日志不进行自动脱敏，请检查内容后再自行提交到 Issue。诊断包只下载到本机，不自动上传。</p>
+        <div class="panel-notes">
+          <p class="panel-desc">HOOK 事件按记录时间筛选；摘要和无逐行时间的原始日志按会话时间范围收集，可能包含范围外内容。空文件也会保留，运行中的日志仅保存本次预览的快照。</p>
+          <p class="panel-desc">预览有效期为 10 分钟；重新生成会替换上一份。日志不进行自动脱敏，请检查内容后再自行提交到 Issue。诊断包只下载到本机，不自动上传。</p>
+        </div>
       </div>
     </section>
   </main>

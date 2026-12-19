@@ -68,6 +68,8 @@ HOTFIX_BASE_URL = os.getenv("AGL_HOTFIX_URL", f"http://127.0.0.1:{HTTP_PROXY_POR
 RESOURCE_DOWNLOAD_URL = os.getenv("AGL_RESOURCE_DOWNLOAD_URL", "https://download-eo.ys4fun.com/pc/resources/")
 # direct：客户端使用官方 CDN；proxy：由本地服务转发缺失资源并避免远端大清单校验。
 RESOURCE_DOWNLOAD_MODE = os.getenv("AGL_RESOURCE_MODE", "proxy")
+# 空环境变量沿用默认值，供 SDK 选择对应的官方资源环境文件。
+SDK_ENVIRONMENT = os.getenv("AGL_SDK_ENVIRONMENT") or "prod"
 
 # ---------------------------------------------------------
 # 5. 本地私有配置覆盖
@@ -88,6 +90,10 @@ def validate_environment() -> tuple[bool, list[str]]:
     issues = []
     if RESOURCE_DOWNLOAD_MODE not in ('direct', 'proxy'):
         issues.append('[错误] AGL_RESOURCE_MODE 必须为 direct 或 proxy。')
+    if SDK_ENVIRONMENT not in ('prod', 'aud', 'hoshimi'):
+        issues.append(
+            f"[错误] AGL_SDK_ENVIRONMENT 必须为 prod、aud 或 hoshimi，当前值：{SDK_ENVIRONMENT!r}。"
+        )
 
     # 1. Python 架构检测
     is_64bit = sys.maxsize > 2**32
