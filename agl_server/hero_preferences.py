@@ -8,7 +8,7 @@ from .hero_training_data import training_catalog, training_condition
 from .proto_bridge import get_bridge
 from .skin_scene_data import active_trials, skin_available, usable_skin_catalog
 
-HERO_COMMANDS = {14028, 14038, 14040, 14046, 14106, 14108, 14114, 71116,
+HERO_COMMANDS = {14028, 14034, 14038, 14040, 14046, 14106, 14108, 14110, 14114, 71116,
                  13012, 13016, 13018, 13026, 13054, 14102, 14104, 71106, 71108, 71114}
 ADMIN_ID = 1001
 ADMIN_WHITE_SKIN = 100102
@@ -103,9 +103,34 @@ def equip_on_hero(user: dict, hero: dict, equip_id: int, position: int) -> None:
     equipped['hero_id'] = hero['id']
 
 
+def _unlock_skin(user: dict, skin_id: int) -> None:
+    """按所属角色逐项核对皮肤解锁条件, 只增加永久库存, 保持当前穿戴."""
+    hero_id = usable_skin_catalog().get(skin_id)
+    if not hero_id or hero_id == skin_id:
+        raise ValueError('皮肤不可解锁')
+    hero = next((h for h in user['heroes'] if h['id'] == hero_id and h.get('unlock', 1)), None)
+    if hero is None or skin_id in user.get('owned_skins', []) or skin_available(user, hero, skin_id):
+        raise ValueError('角色未拥有或皮肤已可用')
+    conditions = read_client_data(f"require('SkinCfg')[{skin_id}].unlock_id_list or {{}}")
+    if not isinstance(conditions, list) or not conditions:
+        raise ValueError('皮肤没有解锁条件')
+    catalog = training_catalog()['ConditionCfg']
+    for condition in conditions:
+        if type(condition) is not int or condition <= 0:
+            raise ValueError('皮肤解锁条件无效')
+        cfg = catalog.get(str(condition))
+        if not cfg or cfg['type'] not in (1001, 1003, 1010, 1019) or not training_condition(user, hero, condition):
+            raise ValueError('皮肤解锁条件未满足')
+    hero['skins'].append(skin_id)
+    user.setdefault('owned_skins', []).append(skin_id)
+
+
 def hero_request(user: dict, command: int, request: dict) -> dict:
-    """保存角色选择和刻印操作，使用真实协议返回对应结果。"""
+    """保存角色选择, 条件皮肤解锁和刻印操作, 使用真实协议返回对应结果."""
     response = {'result': 0}
+    if command == 14110:
+        _unlock_skin(user, request['skin_id'])
+        return response
     if command == 13054:
         if request['type'] not in (1, 2, 3, 4, 5) or request['sign'] not in (0, 1):
             raise ValueError('刻印自动分解设置无效')
@@ -180,10 +205,12 @@ def hero_request(user: dict, command: int, request: dict) -> dict:
     hero = next((h for h in user['heroes'] if h['id'] == hero_id), None)
     if hero is None:
         raise ValueError('角色未拥有')
-    if command == 14046:
+    if command in (14034, 14046):
         skin = request['skin_id'] or hero_id
-        if not skin_available(user, hero, skin):
+        if not hero.get('unlock', 1) or not skin_available(user, hero, skin):
             raise ValueError('战斗皮肤未解锁')
+        if command == 14034:
+            hero['skin_id'] = skin
         hero['battle_skin_id'] = skin
     elif command in (14106, 14108):
         favorites = user.setdefault('favorite_heroes', [])

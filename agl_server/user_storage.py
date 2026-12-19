@@ -30,6 +30,14 @@ FRIEND_CHAT_FILE = CHAT_DIR / "friend_chat.json"
 DEFAULT_STICKERS = list(range(1, 17))
 
 
+def record_login(user: dict, now: int) -> None:
+    """保留最近一次跨日离线区间，避免连续认证覆盖活动开始前的登录记录。"""
+    last = user.get('last_login_at')
+    if type(last) is int and 0 < last <= now - 86400:
+        user['login_gap'] = {'previous': last, 'returned': now}
+    user['last_login_at'] = now
+
+
 class UserManager:
     _instance = None
     _lock = threading.RLock()
@@ -135,7 +143,7 @@ class UserManager:
                         user_data["token"] = token
                         tokens[token] = uid
                         changed = True
-                    user_data["last_login_at"] = int(time.time())
+                    record_login(user_data, int(time.time()))
                     changed = True
                     if changed:
                         self._save_meta(meta)
@@ -289,7 +297,7 @@ class UserManager:
         meta['tokens'].pop(user.get('token'), None)
         user['token'] = secrets.token_urlsafe(32)
         user['nick'] = user['account']
-        user['last_login_at'] = int(time.time())
+        record_login(user, int(time.time()))
         meta['tokens'][user['token']] = user['uid']
         self.save_user(user)
         self._save_meta(meta)

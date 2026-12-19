@@ -59,6 +59,8 @@ def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: 
         if cfg is None:
             raise ValueError('积分奖励编号不存在')
         activity = cfg['activity_id']
+        if activity == 91501:
+            raise ValueError('回廊奖励需按子活动领取')
         if activity == 71271:
             raise ValueError('渔获积分奖励需通过专属活动领取')
         if activity == 111781:

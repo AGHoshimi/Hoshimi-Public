@@ -45,22 +45,27 @@ def initialize_sign(user):
     return state
 
 
+def _ordinary_sign(activity_id: int) -> bool:
+    """携友同行只走专用签到，保留其他同模板活动的普通入口。"""
+    return activity_id != 150011 and sign_catalog()['templates'].get(str(activity_id)) in (1, 208, 275)
+
+
 def sign_pushes(user):
-    """只向普通签到页下发次数，换装与充值活动使用各自的专用协议。"""
+    """只下发普通签到次数，携友同行等专用活动独立初始化。"""
     state = initialize_sign(user)
     today = business_date()
     result = [(11013, {'year': today.year, 'month': today.month, 'day': today.day, 'sign_list': state['days']}),
               (17027, {'version': 1, 'open_sign': state['open_sign'], 'login_days': state['login_days'], 'award_ids': state['award_ids']})]
     opened = {a['activity_id'] for a in build_available_activities() if a['state'] == 1}
     for cfg in sign_catalog()['seven']:
-        if cfg['id'] in opened and sign_catalog()['templates'][str(cfg['id'])] in (1, 208, 275):
+        if cfg['id'] in opened and _ordinary_sign(cfg['id']):
             saved = state.get('seven', {}).get(str(cfg['id']), {})
             result.append((11015, {'activity_id': cfg['id'], 'sign_count': saved.get('count', 0), 'last_sign_time': saved.get('time', 0)}))
     return result
 
 
 def sign_request(user, command, request):
-    """校验每日及累计领奖条件，拒绝专用活动从普通接口绕过领取资格。"""
+    """校验每日及累计领奖条件，阻止携友同行等专用活动通过普通接口重复领奖。"""
     state = initialize_sign(user)
     today = business_date()
     if command == 17028:
@@ -91,7 +96,7 @@ def sign_request(user, command, request):
         state['days'].append(today.day)
     else:
         cfg = next((c for c in sign_catalog()['seven'] if c['id'] == aid), None)
-        if (not cfg or sign_catalog()['templates'].get(str(aid)) not in (1, 208, 275)
+        if (not cfg or not _ordinary_sign(aid)
                 or not cfg['config_list'] or aid not in {a['activity_id'] for a in build_available_activities() if a['state'] == 1}):
             raise ValueError('签到活动未开放')
         saved = state.setdefault('seven', {}).setdefault(str(aid), {'count': 0})

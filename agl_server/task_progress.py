@@ -32,8 +32,8 @@ def advance_activity_task(tasks: dict, task_id: int, value: int) -> bool:
 
 
 def refresh_task_periods(user: dict, now: int | None = None) -> None:
-    """按业务日与周重置任务和邀约次数，保留长期进度。"""
-    from .gameplay_data import client_catalog
+    """按业务日与周重置任务和邀约次数，携友同行只重置 205 类任务。"""
+    from .gameplay_data import _RECALL_TASK_ACTIVITY, client_catalog
     day = business_day(int(time.time()) if now is None else now)
     if 'invite_plot' in user:
         from .invite_plot import refresh_invite_day
@@ -46,8 +46,9 @@ def refresh_task_periods(user: dict, now: int | None = None) -> None:
         if key in saved and saved[key] != current:
             for cfg in client_catalog()['tasks']:
                 daily = kind == 6 and cfg['type'] == 3001 and cfg['activity_id'] in _DAILY_ACTIVITIES
+                recall = kind == 6 and cfg['type'] == 205 and cfg['activity_id'] == _RECALL_TASK_ACTIVITY
                 opening = cfg['activity_id'] == NEW_SERVER and cfg['type'] == (1001 if kind == 6 else 1002)
-                if cfg['type'] == kind or daily or opening:
+                if cfg['type'] == kind or daily or recall or opening:
                     tasks.pop(str(cfg['id']), None)
             user.setdefault('task_points', {}).pop('1' if kind == 6 else '3', None)
             if kind == 5:
@@ -56,8 +57,8 @@ def refresh_task_periods(user: dict, now: int | None = None) -> None:
 
 
 def update_task_progress(user: dict, condition: int, amount: int = 1, parameter: int = 0) -> bool:
-    """更新当前可见任务，新服和线索活动的累计登录按业务日计数。"""
-    from .gameplay_data import client_catalog, task_data
+    """按配置更新登录和分享等事件，线索与携友同行累计登录按业务日去重。"""
+    from .gameplay_data import _RECALL_TASK_ACTIVITY, client_catalog, task_data
     active = {row['id'] for row in task_data(user)['assignment_list']}
     changed = False
     opening = None
@@ -74,12 +75,18 @@ def update_task_progress(user: dict, condition: int, amount: int = 1, parameter:
             continue
         entry = user.setdefault('tasks', {}).setdefault(str(cfg['id']), {'progress': 0, 'complete_flag': 0})
         if entry['complete_flag'] == 0:
-            if condition == 1 and cfg['activity_id'] in _CLUE_TASK_ACTIVITIES:
+            increment = amount
+            recall_login = condition == 1 and cfg['activity_id'] == _RECALL_TASK_ACTIVITY and cfg['type'] == 206
+            if recall_login:
+                if amount <= 0:
+                    continue
+                increment = 1
+            if recall_login or (condition == 1 and cfg['activity_id'] in _CLUE_TASK_ACTIVITIES):
                 day = business_day(int(time.time()))
                 if entry.get('login_day', -1) >= day:
                     continue
                 entry['login_day'] = day
-            progress = min(cfg['need'], entry['progress'] + amount)
+            progress = min(cfg['need'], entry['progress'] + increment)
             changed |= progress != entry['progress']
             entry['progress'] = progress
     return advance_regression_tasks(user, condition, amount, parameter) or changed

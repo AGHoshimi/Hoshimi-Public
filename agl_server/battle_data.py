@@ -76,7 +76,11 @@ STAGE_CONFIGS = {
     35: 'BattleMythicFinalCfg', 53: 'BattleEquipSeizureStageCfg',
     18: 'BattleHeartDemonStageCfg', 19: 'BattleRaceTrialStageCfg', 45: 'BattleActivityAffixSelectCfg',
     22: 'BattleSlayerStageCfg', 24: 'BattleParkourStageCfg',
+    79: 'BattleCoreKaliCfg',
     27: 'BattleSoloChallengeStageCfg',
+    34: 'BattleActivityRaceStageCfg',
+    58: 'BattleKagutsuchiStageCfg',
+    83: 'BattleGodEaterDailyMonsterCfg',
     28: 'BattleLeviathanGamesCfg', 29: 'BattleCrosswaveCfg',
     39: 'BattleSoloSlayerCfg',
     41: 'BattleSequentialBattleStageCfg',
@@ -153,7 +157,7 @@ def stage_config(stage_type: int, stage_id: int) -> dict:
 
 
 def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, dict]:
-    """校验关卡和队伍，核对角色强化前置，固定连续战斗轮次、权钥与词缀快照。"""
+    """校验关卡、天父试用队伍及难度，解析回廊序号并固定惑山行纪日期。"""
     common = deepcopy(request['common_info'])
     if common['type'] in (11, 35):
         from .mythic_advance import prepare_mythic_battle
@@ -198,6 +202,9 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
         if common['type'] == 23:
             from .first_pass import prepare_first_pass_battle
             actual_dest = prepare_first_pass_battle(user, common)['stage']
+        if common['type'] == 34:
+            from .activity_race import prepare_activity_race
+            actual_dest = prepare_activity_race(user, common)
         if common['type'] == 60:
             from .destroy_box import prepare_destroy_box_battle
             actual_dest = prepare_destroy_box_battle(user, common)['stage_id']
@@ -230,6 +237,9 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
         if common['type'] == 78:
             from .rogue_team import prepare_rogue_battle
             actual_dest = prepare_rogue_battle(user, common)
+        if common['type'] == 79:
+            from .kali import check_kali_battle
+            check_kali_battle(user, common, actual_dest)
         if common['type'] == 74 and actual_dest == 0:
             from .resident_board_data import board_run, board_entity
             from .resident_catalog import resident_config
@@ -249,6 +259,12 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
             cfg = stage_config(common['type'], actual_dest)
     if not cfg:
         raise ValueError('关卡不存在或尚未实现对应玩法')
+    if common['type'] == 58:
+        from .kagutsuchi import prepare_kagutsuchi_battle
+        cfg = {**cfg, **prepare_kagutsuchi_battle(user, common)}
+    if common['type'] == 83:
+        from .week_boss import check_week_boss
+        check_week_boss(user, common, cfg['id'])
     if common['type'] == 68:
         from .hero_enhance import check_hero_enhance_battle
         check_hero_enhance_battle(user, common, cfg['id'])
@@ -420,7 +436,7 @@ def start_story(request: dict, user: dict | None = None) -> dict:
 
 
 def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
-    """先校验玩法再重放或结算，常驻支线和角色强化仅首通掉落，连续战斗与权钥增幅胜利锁队。"""
+    """先校验玩法再重放或结算，天父按累计伤害判定击杀，回廊及惑山行纪按各自首通发奖。"""
     if not battle or battle['id'] != battle_id:
         raise ValueError('战斗 ID 不匹配')
     if battle.get('period_expired'):
@@ -434,6 +450,20 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
     if battle['common']['type'] == 23:
         from .first_pass import validate_first_pass_battle
         validate_first_pass_battle(user, battle)
+    if battle['common']['type'] == 79:
+        from .kali import check_kali_battle
+        check_kali_battle(user, battle['common'], battle['config']['id'])
+    if battle['common']['type'] == 34:
+        from .activity_race import prepare_activity_race
+        if prepare_activity_race(user, battle['common']) != battle['config']['id']:
+            raise ValueError('回廊战斗关卡不匹配')
+    if battle['common']['type'] == 58:
+        from .kagutsuchi import validate_kagutsuchi_battle
+        validate_kagutsuchi_battle(user, battle)
+    if battle['common']['type'] == 83:
+        from .week_boss import check_week_boss, settle_week_boss
+        challenge = check_week_boss(user, battle['common'], battle['config']['id'],
+                                    battle['settlement'] is not None, battle['started'])
     if battle['common']['type'] == 60:
         from .destroy_box import validate_destroy_box_battle
         validate_destroy_box_battle(user, battle)
@@ -497,6 +527,8 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
     result = min(report['result'], 3)
     info = report['info']
     common = battle['common']
+    if common['type'] == 83:
+        result = settle_week_boss(user, challenge, result, info)
     if common['type'] == 93:
         from .neural_matrix import settle_neural_battle
         result = settle_neural_battle(user, battle)
@@ -558,7 +590,7 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
             achieved = value >= need
         stars.append({'star_id': index, 'now_progress': value, 'need_progress': need,
                       'is_achieve': int(win and achieved)})
-    progress_dest = (battle['config']['id'] if common['type'] in (20, 21, 27, 35, 65) or (common['type'] == 74 and common['dest'] == 0)
+    progress_dest = (battle['config']['id'] if common['type'] in (20, 21, 27, 34, 35, 65) or (common['type'] == 74 and common['dest'] == 0)
                      else common['dest'])
     key = f"{common['type']}:{progress_dest}"
     if common['type'] == 100:
@@ -569,6 +601,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
     if common['type'] == 39 and result in (1, 2):
         progress['survival_time'] = max(progress.get('survival_time', -1), seconds)
     times = max(1, min(common.get('battle_times') or 1, battle.get('max_times', 5)))
+    if common['type'] == 34:
+        from .activity_race import complete_activity_race
+        complete_activity_race(user, battle, result, info, times)
     if win:
         cost = battle_cost_for(user, common['type'], progress_dest, battle['config'])
         exp = battle_exp_reward(battle['config'], cost, times)
@@ -623,6 +658,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
             from .chapter_maps import complete_chapter_stage
             complete_chapter_stage(user, common['dest'])
         battle['resident_rewards'] = complete_resident_battle(user, battle, seconds, info)
+        if common['type'] == 58:
+            from .kagutsuchi import complete_kagutsuchi_battle
+            battle['resident_rewards'].extend(complete_kagutsuchi_battle(user, battle))
         if common['type'] in (20, 21):
             from .hero_trial import complete_activity_trial
             battle['resident_rewards'].extend(complete_activity_trial(progress, common, progress_dest))
@@ -653,7 +691,7 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
             complete_node(user, common['index'])
     resident_rewards = battle.get('resident_rewards', [])
     drop_runs = []
-    if win and common['type'] not in (18, 89) and (common['type'] != 68 or progress['clear_times'] == 1):
+    if win and common['type'] not in (18, 58, 89) and (common['type'] != 68 or progress['clear_times'] == 1):
         drop_id = battle['config'].get('drop_lib_id', 0)
         drop_times = times
         if common['type'] == 601 and progress_dest in progress_catalog()['standalone_subplots']:
@@ -663,7 +701,10 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
             drop_id = drop_ids[1]
             drop_times = int(progress['clear_times'] == times)
         drop_table = drop_config(drop_id)
-        drop_runs = [roll_drops(drop_table, 1) for _ in range(drop_times)]
+        for index in range(drop_times):
+            if common['type'] == 34 and drop_table.get('base_drop') and (index or progress['clear_times'] > times):
+                drop_table = {**drop_table, 'base_drop': []}
+            drop_runs.append(roll_drops(drop_table, 1))
     gains = [gain for run in drop_runs for gain in run] + resident_rewards
     if gains:
         grant_rewards(user, gains)

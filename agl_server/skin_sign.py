@@ -96,7 +96,7 @@ def skin_sign_pushes(user: dict, activities: list[dict]) -> list[tuple]:
     return pushes
 
 
-def _grant(user: dict, pairs: list) -> list[dict]:
+def grant_activity_rewards(user: dict, pairs: list) -> list[dict]:
     """逐项发放，重复角色返回实际情报和转换来源，批量领取保留请求顺序。"""
     rewards = []
     for item, amount in pairs:
@@ -122,7 +122,7 @@ def skin_sign_request(user: dict, command: int, request: dict) -> tuple[dict, li
     if command == 11106:
         if not game['gift'] or saved['gift_reward']:
             raise ValueError('签到赠礼不存在或已经领取')
-        rewards = _grant(user, game['gift'])
+        rewards = grant_activity_rewards(user, game['gift'])
         saved['gift_reward'] = 1
     else:
         if command == 11098:
@@ -144,7 +144,7 @@ def skin_sign_request(user: dict, command: int, request: dict) -> tuple[dict, li
             spend_items(user, [{'id': game['costs'][price][0], 'num': game['costs'][price][1]}])
             saved['today_buy_num'] += 1
             saved['unlock_times'] += 1
-        rewards = _grant(user, [game['rewards'][str(entry)] for entry in ids])
+        rewards = grant_activity_rewards(user, [game['rewards'][str(entry)] for entry in ids])
         saved['gain_reward'].extend(ids)
         saved['unlock_reward'] = [entry for entry in saved['unlock_reward'] if entry not in ids]
         saved.update(count=len(saved['gain_reward']), date=business_date().isoformat(), time=int(time.time()))

@@ -14,9 +14,12 @@ from .passport_progress import passport_rewards
 from .regression import active_regression, regression_tasks
 
 
+_RECALL_TASK_ACTIVITY = 150041
+
+
 @lru_cache(maxsize=1)
 def client_catalog() -> dict:
-    """读取当前客户端配置，按玩法保留初始化需要的字段。"""
+    """读取初始化配置，保留携友同行任务以便活动关闭时仍能跨日重置。"""
     return read_client_data('''(function()
         local result = {tasks={}, resources={}, equip_groups={}, teach={}, hero_teach={}, equip_suit_ids={}}
         local activities={}
@@ -53,7 +56,7 @@ def client_catalog() -> dict:
         result.equip_suit_ids = require('EquipSuitCfg').all
         return result
     end)()'''.replace('__ACTIVITY_IDS__', lua_value(
-        [cfg['activity_id'] for cfg in build_available_activities() if cfg['state'] == 1])))
+        [cfg['activity_id'] for cfg in build_available_activities() if cfg['state'] == 1] + [_RECALL_TASK_ACTIVITY])))
 
 
 def passport_data(user: dict) -> dict:
@@ -81,7 +84,7 @@ def story_phase(user: dict) -> int:
 
 
 def task_data(user: dict) -> dict:
-    """按同一时刻筛选排期、剧情阶段和存档有效期，供任务列表、进度及领奖共用。"""
+    """按排期、携友同行资格、剧情阶段和有效期筛选列表、进度及领奖共用的任务。"""
     if 'resident_rogue' in user:
         from .resident_tasks import update_rogue_tasks
         update_rogue_tasks(user)
@@ -104,6 +107,10 @@ def task_data(user: dict) -> dict:
     phase = story_phase(user)
     tasks = []
     activities = {cfg['activity_id'] for cfg in build_available_activities() if cfg['state'] == 1}
+    if _RECALL_TASK_ACTIVITY in activities:
+        from .activity_recall import recall_tasks_open
+        if 152051 not in activities or not recall_tasks_open(user):
+            activities.remove(_RECALL_TASK_ACTIVITY)
     for cfg in client_catalog()["tasks"]:
         if cfg["activity_id"] and cfg["activity_id"] not in activities:
             continue
@@ -189,7 +196,7 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
 
 
 def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
-    """同步对应玩法的队伍锁、角色强化通关、成绩、收藏及领奖历史。"""
+    """同步对应玩法的首领伤害、队伍锁、角色强化通关、成绩、收藏及领奖历史。"""
     from .battle_progress import story_progress
     from .equip_exploration import exploration_pushes
     from .hero_oath import assignment_pushes
@@ -225,6 +232,12 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
     elif stage_type == 60:
         from .destroy_box import destroy_box_pushes
         data = destroy_box_pushes(user, build_available_activities())
+    elif stage_type == 83:
+        from .week_boss import week_boss_pushes
+        data = week_boss_pushes(user, build_available_activities())
+    elif stage_type == 79:
+        from .kali import kali_pushes
+        data = kali_pushes(user, build_available_activities())
     elif stage_type == 68:
         from .hero_enhance import hero_enhance_pushes
         data = hero_enhance_pushes(user, build_available_activities())

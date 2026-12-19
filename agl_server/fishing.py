@@ -11,7 +11,7 @@ from .gameplay_protocol import read_client_data
 from .item_catalog import give_items
 from .local_social import public_profile
 from .resident_catalog import resident_rows
-from .resident_points import point_reward_index
+from .resident_points import activity_point_claims, point_reward_history, point_reward_index
 from .server_clock import business_day
 from .user_storage import get_user_manager
 
@@ -119,22 +119,34 @@ def _counts(state: dict) -> dict[int, int]:
     return counts
 
 
+def _legacy_claims(user: dict) -> tuple[list[int], bool]:
+    """旧版通用积分记录只参与展示和防重，不覆盖本活动的得分与领奖记录。"""
+    resident = user.get('resident', {})
+    if not isinstance(resident, dict):
+        return [], False
+    history, valid = point_reward_history(resident.get('point_rewards', []))
+    return activity_point_claims(history, _ACTIVITY), valid
+
+
 def fishing_pushes(user: dict, activities: list[dict], daily: bool = False) -> list:
     """登录和跨日恢复捕获、需求与领奖状态，不下发赠送流水。"""
     now = int(time.time())
     if _start(activities, now) is None:
         return []
     day = business_day(now)
+    raw = user.get('fishing', {})
+    if daily and (not isinstance(raw, dict) or raw.get('day', day) == day):
+        return []
     try:
         state = _read(user, day)
     except ValueError:
         return []
-    if daily and user.get('fishing', {}).get('day', day) == day:
-        return []
-    if 'fishing' in user:
+    if raw.get('day', day) != day:
         user['fishing'] = state
     info = {key: state[key] for key in ('score', 'today_total_score', 'today_treasure_num', 'fish_info',
                                         'request_info', 'received_award_list', 'received_constitute_list')}
+    legacy, _ = _legacy_claims(user)
+    info['received_award_list'] = list(dict.fromkeys(state['received_award_list'] + legacy))
     info.update(activity_id=_ACTIVITY, send_present_list=[
         {'id': uid, 'num': count} for uid, count in sorted(_counts(state).items())])
     return [(60001, {'info': info})]
@@ -153,7 +165,7 @@ def _add(state: dict, fish: int, count: int, length: int) -> dict:
 
 
 def _friend(user: dict, uid: int, day: int) -> tuple[dict, dict]:
-    """好友可见性由既有关系表和双向黑名单决定，不修改对方存档。"""
+    """调用方筛选可见好友后，只读加载对方已提交的渔获记录。"""
     peer = get_user_manager().read_social_user(uid)
     if not peer or uid == user['uid']:
         raise ValueError('赠鱼对象无效')
@@ -252,8 +264,9 @@ def fishing_request(user: dict, command: int, request: dict) -> tuple[dict, list
     elif command == 60012:
         key = request['award_id']
         tier = point_reward_index().get(key)
-        if (not tier or tier['activity_id'] != _ACTIVITY or state['score'] < tier['need']
-                or key in state['received_award_list'] or key in user.get('resident', {}).get('point_rewards', [])):
+        legacy, valid = _legacy_claims(user)
+        if (not valid or not tier or tier['activity_id'] != _ACTIVITY or state['score'] < tier['need']
+                or key in state['received_award_list'] or key in legacy):
             raise ValueError('渔获积分不足或已领取')
         result['reward_list'] = give_items(user, [{'id': item, 'num': num} for item, num in tier['reward_item_list']])
         state['received_award_list'].append(key)
