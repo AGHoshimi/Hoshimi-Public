@@ -5,6 +5,7 @@ import time
 
 from .backhome_catalog import backhome_catalog, home_config
 from .backhome_data import backhome_state
+from .friends import friend_ids
 from .local_social import local_users, public_user
 from .server_clock import business_day
 
@@ -37,19 +38,19 @@ def validate_sequence(user: dict, sequence: dict) -> None:
         raise ValueError('编舞动作为空、超出时长或尚未解锁')
 
 
-def shared_sequence(user: dict, uid: int) -> tuple:
+def shared_sequence(accounts: list[dict], uid: int) -> tuple:
     """分享UID由服务端生成且全本机唯一，未知或已撤销的作品不能访问。"""
-    for other in local_users(user):
+    for other in accounts:
         row = next((r for r in other.get('backhome', {}).get('idol', {}).get('shared', []) if r['uid'] == uid), None)
         if row:
             return other, row
     raise ValueError('分享编舞不存在或已撤销')
 
 
-def sequence_statistics(user: dict, uid: int) -> dict:
-    """收藏、点赞和浏览只汇总真实本机账号事实，不跨账号写入半完成数据。"""
+def sequence_statistics(accounts: list[dict], uid: int) -> dict:
+    """用本次请求的账号副本汇总互动，包含本人刚写入的收藏和浏览。"""
     collected, liked, viewed = 0, 0, 0
-    for other in local_users(user):
+    for other in accounts:
         data = other.get('backhome', {}).get('idol', {})
         collected += int(uid in data.get('collected', []))
         liked += sum(r['uid'] == uid for r in data.get('sequence_likes', []))
@@ -57,9 +58,9 @@ def sequence_statistics(user: dict, uid: int) -> dict:
     return {'be_collected_num': collected, 'be_liked_num': liked, 'be_viewed_num': viewed}
 
 
-def sequence_brief(user: dict, owner: dict, row: dict) -> dict:
+def sequence_brief(user: dict, owner: dict, row: dict, accounts: list[dict]) -> dict:
     """推荐列表只发送作品摘要，详情查询才返回完整动作序列。"""
-    stats = sequence_statistics(user, row['uid'])
+    stats = sequence_statistics(accounts, row['uid'])
     likes = backhome_state(user)['idol']['sequence_likes']
     base = row['base_sequence']
     return {'sequence_uid': row['uid'], 'user_id': owner['uid'], 'liked_timestamp': next(
@@ -113,7 +114,7 @@ def dance_request(user: dict, command: int, request: dict) -> dict:
             raise ValueError('自己的分享作品不存在')
         state['shared'].remove(row)
     elif command == 58208:
-        owner, row = shared_sequence(user, request['uid'])
+        owner, row = shared_sequence(local_users(user), request['uid'])
         if owner['uid'] == user['uid']:
             raise ValueError('不能点赞自己的编舞')
         day = business_day(int(time.time()))
@@ -123,18 +124,20 @@ def dance_request(user: dict, command: int, request: dict) -> dict:
                 raise ValueError('今日编舞点赞次数已达上限')
             likes.append({'uid': row['uid'], 'day': day, 'timestamp': int(time.time())})
     elif command == 58210:
-        owner, row = shared_sequence(user, request['uid'])
+        accounts = local_users(user)
+        _, row = shared_sequence(accounts, request['uid'])
         if row['base_sequence'] != request['sequence']['base_sequence']:
             raise ValueError('收藏动作与分享作品不一致')
         save_sequence(user, request)
         if row['uid'] not in state['collected']:
             state['collected'].append(row['uid'])
-        return {'result': 0, 'be_collected_num': sequence_statistics(user, row['uid'])['be_collected_num']}
+        return {'result': 0, 'be_collected_num': sequence_statistics(accounts, row['uid'])['be_collected_num']}
     elif command == 58212:
-        owner, row = shared_sequence(user, request['sequence_uid'])
+        accounts = local_users(user)
+        _, row = shared_sequence(accounts, request['sequence_uid'])
         if row['uid'] not in state['sequence_views']:
             state['sequence_views'].append(row['uid'])
-        stats = sequence_statistics(user, row['uid'])
+        stats = sequence_statistics(accounts, row['uid'])
         day = business_day(int(time.time()))
         return {'result': 0, 'own_today_liked_num': int(any(
             r['uid'] == row['uid'] and r['day'] == day for r in state['sequence_likes'])),
@@ -143,18 +146,25 @@ def dance_request(user: dict, command: int, request: dict) -> dict:
         if request['type'] not in (1, 2, 3):
             raise ValueError('编舞推荐类型无效')
         briefs, authors = [], []
-        for other in local_users(user):
-            if request['type'] == 1 and other['uid'] not in user.get('friends', []):
+        friends = friend_ids(user) if request['type'] == 1 else None
+        accounts = local_users(user)
+        for other in accounts:
+            if friends is not None and other['uid'] not in friends:
+                continue
+            authors.append(public_user(other))
+            if len(briefs) == 20:
                 continue
             for row in other.get('backhome', {}).get('idol', {}).get('shared', []):
                 if request['type'] == 3 and row['uid'] not in state['sequence_views']:
                     continue
-                briefs.append(sequence_brief(user, other, row))
-            authors.append(public_user(other))
-        return {'result': 0, 'sequence_brief_list': briefs[:20], 'user_brief_list': authors}
+                briefs.append(sequence_brief(user, other, row, accounts))
+                if len(briefs) == 20:
+                    break
+        return {'result': 0, 'sequence_brief_list': briefs, 'user_brief_list': authors}
     elif command == 58216:
+        accounts = local_users(user) if state['shared'] else []
         return {'result': 0, 'sequence_statistics_list': [
-            {'sequence_uid': r['uid'], 'statistics': sequence_statistics(user, r['uid'])} for r in state['shared']]}
+            {'sequence_uid': r['uid'], 'statistics': sequence_statistics(accounts, r['uid'])} for r in state['shared']]}
     else:
         raise ValueError('编舞指令未支持')
     return {'result': 0}

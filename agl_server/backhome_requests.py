@@ -6,14 +6,24 @@ from .backhome_catalog import backhome_catalog
 from .backhome_canteen import CANTEEN_COMMANDS, canteen_request, tick_canteen
 from .backhome_dance import DANCE_COMMANDS, dance_request, sequence_statistics
 from .backhome_data import backhome_detail, backhome_simple, backhome_state, enter_backhome, tick_fatigue, update_home_suits
-from .backhome_idol import IDOL_COMMANDS, idol_info, idol_pve_data, idol_request
+from .backhome_idol import (IDOL_COMMANDS, idol_battle_request, idol_info, idol_pve_data, idol_request,
+                            legacy_idol_start)
 from .backhome_rooms import ROOM_COMMANDS, room_request
 from .backhome_tasks import home_event
-from .backhome_visits import VISIT_COMMANDS, visit_request, visit_status
+from .backhome_visits import (VISIT_COMMANDS, claim_visit_gifts, incoming_visits, record_home_visit,
+                              visit_request, visit_status)
 from .battle_rewards import inventory_pushes
 from .currency_data import build_currency_balances
+from .local_social import local_user, local_users
 
-BACKHOME_COMMANDS = {58002} | CANTEEN_COMMANDS | DANCE_COMMANDS | IDOL_COMMANDS | ROOM_COMMANDS | VISIT_COMMANDS
+LEGACY_HOME_COMMANDS = {
+    39002: 58102, 39004: 58104, 39006: 58106, 39008: 58108, 39014: 58114, 39016: 58116,
+    39020: 58120, 39026: 58126, 39028: 58128, 39030: 58130, 39032: 58132, 39034: 58134, 39036: 58136,
+    39038: 58138, 39042: 58142, 39044: 58144, 39046: 58146, 39054: 58154, 39058: 58158,
+    39060: 58160, 39064: 58164,
+}
+BACKHOME_COMMANDS = ({58002} | CANTEEN_COMMANDS | DANCE_COMMANDS | IDOL_COMMANDS | ROOM_COMMANDS
+                     | VISIT_COMMANDS | set(LEGACY_HOME_COMMANDS))
 BACKHOME_ONEWAY_COMMANDS = {58196}
 
 
@@ -21,10 +31,11 @@ def backhome_initial_pushes(user: dict) -> list[tuple]:
     """登录初始化游园街、访客、偶像竞技、编舞和图鉴，列表只包含实际状态。"""
     state = backhome_state(user)
     shared = deepcopy(state['idol']['shared'])
+    accounts = local_users(user)
     for row in shared:
-        row['statistics'] = sequence_statistics(user, row['uid'])
+        row['statistics'] = sequence_statistics(accounts, row['uid'])
     simple = backhome_simple(user)
-    visits = visit_status(user)
+    visits = visit_status(user, incoming_visits(user, accounts))
     simple['received_be_visited_gift_num'] = visits['received_be_visited_gift_num']
     return [(58001, simple), (58065, visits), (58169, idol_info(user)), (58189, idol_pve_data(user)),
             (58191, {'get_id_list': list(state['idol']['get_id_list']), 'point': state['idol']['point']}),
@@ -33,7 +44,9 @@ def backhome_initial_pushes(user: dict) -> list[tuple]:
 
 
 def backhome_request(user: dict, command: int, request: dict) -> tuple:
-    """全部状态在请求克隆中变更，外层完成真实协议编码后才写盘。"""
+    """新旧请求共用结算和任务进度，按来包版本裁剪应答并选择套装推送。"""
+    original = command
+    command = LEGACY_HOME_COMMANDS.get(command, command)
     state = backhome_state(user)
     previous = deepcopy(state['canteen'])
     changed_npc = tick_fatigue(user)
@@ -51,12 +64,25 @@ def backhome_request(user: dict, command: int, request: dict) -> tuple:
         response = room_request(user, command, request)
     elif command in CANTEEN_COMMANDS:
         response = canteen_request(user, command, request)
+    elif command == 58056:
+        target = local_user(user, request['user_id'])
+        record_home_visit(user, target)
+        visits = incoming_visits(user, local_users(user, target=target))
+        response = {'result': 0}
+    elif command == 58060:
+        visits = incoming_visits(user, local_users(user))
+        response = claim_visit_gifts(user, visits)
     elif command in VISIT_COMMANDS:
         response = visit_request(user, command, request)
     elif command in DANCE_COMMANDS:
         response = dance_request(user, command, request)
     elif command in IDOL_COMMANDS:
+        if command in (58160, 58164):
+            request = idol_battle_request(original, request, state['idol'].get('pending', {}))
         response = idol_request(user, command, request)
+        if original == 39060:
+            state['idol']['pending']['legacy_pvp'] = True
+            response = legacy_idol_start(response, request['stage_id'])
     else:
         raise ValueError('游园街指令未支持')
     if command in BACKHOME_ONEWAY_COMMANDS:
@@ -66,7 +92,7 @@ def backhome_request(user: dict, command: int, request: dict) -> tuple:
         previous_suits = list(state['backhome_suit_id_list'])
         update_home_suits(user)
         if previous_suits != state['backhome_suit_id_list']:
-            pushes.append((58157, {'suit_id_list': state['backhome_suit_id_list']}))
+            pushes.append((39057 if original != command else 58157, {'suit_id_list': state['backhome_suit_id_list']}))
     if command == 58166:
         home_event(user, 2009)
         pushes.append((58171, {'exercise_times_info': idol_info(user)['exercise_times_info']}))
@@ -91,7 +117,7 @@ def backhome_request(user: dict, command: int, request: dict) -> tuple:
     if command == 58002:
         # 首次进入的配置物品先同步，58003回调才据此进入场景。
         pushes.extend(inventory_pushes(user)[:2])
-    elif command not in (58050, 58054, 58058, 58148, 58180, 58182, 58184, 58214, 58216):
+    elif command not in (39048, 58050, 58054, 58058, 58148, 58180, 58182, 58184, 58214, 58216):
         pushes.extend(inventory_pushes(user)[:2])
     if previous != state['canteen'] and command != 58002:
         auto['earnings'] = state['canteen']['business']['earnings']
@@ -99,13 +125,17 @@ def backhome_request(user: dict, command: int, request: dict) -> tuple:
         auto['food'] = deepcopy(list(state['food'].values()))
         pushes.append((58023, auto))
     if command in (58060, 58056):
-        pushes.append((58065, visit_status(user)))
+        pushes.append((58065, visit_status(user, visits)))
     if command in (58166, 58164, 58106, 58120, 58138, 58154, 58018):
         from .gameplay_data import task_data
         pushes.append((28001, task_data(user)))
     if command == 58192:
         pushes.append((58191, {'get_id_list': list(state['idol']['get_id_list']), 'point': state['idol']['point']}))
-    if command not in (58002, 58058, 58050, 58054, 58148, 58180, 58182, 58184, 58212, 58214, 58216):
+    if command not in (39048, 58002, 58058, 58050, 58054, 58148, 58180, 58182, 58184, 58212, 58214, 58216):
         pushes.append((58027, {'fatigue_list': [
             {'archives_id': h['archives_id'], 'fatigue': h['fatigue']} for h in state['heroes'].values()]}))
+    if original in (39038, 39054):
+        response = {'result': response['result']}
+    elif original == 39064:
+        response = {'result': response['result'], 'is_success': response['battle_result'] == 1}
     return response, pushes

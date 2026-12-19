@@ -196,8 +196,10 @@ def equip_request(user: dict, command: int, request: dict) -> dict:
             key = 'equip_reset_cost' if command == 13032 else 'equip_hero_reset_cost'
             spend_items(user, material_cost(settings[key][0]))
             if command == 13032:
+                from .task_progress import update_task_progress
                 equip['race_preview'] = race
                 response['race_preview'] = race
+                update_task_progress(user, 205)
             else:
                 equip['race'] = race
                 equip['is_lock'] = True

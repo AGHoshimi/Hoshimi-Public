@@ -9,7 +9,7 @@ from .battle_rewards import grant_rewards, spend_items
 from .hero_training_data import item_cost
 from .skin_scene_data import skin_available
 
-ROOM_COMMANDS = {58010, 58040, 58126, 58128, 58130, 58132, 58134, 58136, 58138,
+ROOM_COMMANDS = {39052, 58010, 58040, 58126, 58128, 58130, 58132, 58134, 58136, 58138,
                  58142, 58144, 58146, 58152, 58154, 58158, 58196, 58218}
 
 
@@ -262,10 +262,10 @@ def room_request(user: dict, command: int, request: dict) -> dict:
         positions = [r['pos_id'] for r in state['rooms']]
         if len(positions) != len(set(positions)):
             raise ValueError('楼层位置重复')
-    elif command == 58152:
+    elif command in (39052, 58152):
         room = owned_room(user, request['architecture_id'])
         state['exhibition_id'] = room['id']
-        state['picture_link'] = request['picture_link']
+        state['picture_link'] = room.get('picture_link', '') if command == 39052 else request['picture_link']
         state['layout_uid'] = state.get('layout_uid', 1) + 1
     elif command == 58158:
         state['share_is_open'] = request['is_open']

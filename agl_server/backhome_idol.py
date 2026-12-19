@@ -8,20 +8,25 @@ from .backhome_data import backhome_state
 from .backhome_idol_battle import generate_idol_battle, idol_actor
 from .battle_rewards import grant_rewards, spend_items
 from .hero_training_data import item_cost, training_catalog
+from .friends import friend_ids
 from .local_social import local_user, local_users, public_profile
 
 IDOL_COMMANDS = {58160, 58164, 58166, 58174, 58176, 58178, 58180, 58182, 58184, 58186, 58192}
 
 
+def idol_pvp_stage() -> int:
+    """登录和未指定舞台的旧版挑战共用本机当前的对战舞台。"""
+    return min(int(stage) for stage in backhome_catalog()['IdolTraineePvpBattleCfg'])
+
+
 def idol_info(user: dict) -> dict:
     """恢复真实偶像属性、攻守选择、训练次数和已实际通关关卡。"""
     state = backhome_state(user)['idol']
-    stage = min(int(i) for i in backhome_catalog()['IdolTraineePvpBattleCfg'])
     return {'attack_hero_id_list': deepcopy(state['attack_hero_id_list']),
             'defend_hero_id_list': deepcopy(state['defend_hero_id_list']),
             'hero_list': deepcopy(list(state['heroes'].values())),
             'exercise_times_info': {'use_times': state['use_times'], 'camp_list': list(state['camp_list'])},
-            'pvp_stage_info': {'stage_id': stage, 'refresh_timestamp': 0}, 'hero_pos_list': deepcopy(state['hero_pos_list'])}
+            'pvp_stage_info': {'stage_id': idol_pvp_stage(), 'refresh_timestamp': 0}, 'hero_pos_list': deepcopy(state['hero_pos_list'])}
 
 
 def idol_pve_data(user: dict) -> dict:
@@ -87,6 +92,32 @@ def train_idol(user: dict, request: dict) -> dict:
     return {'result': 0, 'fatigue': hero['fatigue'], 'attribute_value': data['attribute_list'][index - 1]}
 
 
+def idol_battle_request(original: int, request: dict, pending: dict) -> dict:
+    """旧版仅发起普通本机挑战，无编号结算和未结算重试只能使用原协议的对局。"""
+    legacy = original in (39060, 39064)
+    if pending and (original in (39064, 58164) or not pending['settled']):
+        if legacy != pending.get('legacy_pvp', False):
+            raise ValueError('偶像对战协议版本不匹配')
+    if original == 39060:
+        stage = pending['stage_id'] if pending and not pending['settled'] else idol_pvp_stage()
+        return {'battle_type': 2, 'defender_uid': request['enemy_uid'], 'stage_id': stage}
+    if original == 39064:
+        return {'battle_type': 2}
+    return request
+
+
+def legacy_idol_start(start: dict, stage: int) -> dict:
+    """按旧协议字段名投影双方动作和得分，保留原始战报供重试和历史回放。"""
+    def action(entry: dict) -> dict:
+        return {'type': entry['atk_style_id'], 'id': entry['skill_id'], 'index_list': entry['index_list']}
+
+    rounds = [{'round_index': row['round_index'], 'my_action': action(row['attack_user_action']),
+               'enemy_action': action(row['defend_user_action']), 'my_score': row['attack_user_score'],
+               'enemy_score': row['defend_user_score']} for row in start['round_list']]
+    return {'result': start['result'], 'round_list': rounds, 'my_skin_id': start['attacker_skin_id'],
+            'enemy_skin_id': start['defender_skin_id'], 'stage_id': stage}
+
+
 def begin_idol_battle(user: dict, command: int, request: dict) -> dict:
     """创建不可由客户端修改的完整回放快照，断线重试复用尚未结算的对局。"""
     state = backhome_state(user)['idol']
@@ -115,7 +146,7 @@ def begin_idol_battle(user: dict, command: int, request: dict) -> dict:
         profile = {'nick': npc['name'], 'icon': 2110841, 'icon_frame': 2001}
     else:
         target = local_user(user, target_uid)
-        if target_uid == user['uid'] or kind == 1 and target_uid not in user.get('friends', []):
+        if target_uid == user['uid'] or kind == 1 and target_uid not in friend_ids(user):
             raise ValueError('对战目标不是合法本机对手')
         other = backhome_state(target)['idol']
         validate_idol_team(target, other['defend_hero_id_list'])
@@ -263,11 +294,12 @@ def idol_request(user: dict, command: int, request: dict) -> dict:
     elif command == 58180:
         if request['battle_type'] not in (1, 2):
             raise ValueError('偶像对手列表类型无效')
+        friends = friend_ids(user) if request['battle_type'] == 1 else None
         rows = []
         for other in local_users(user):
             if other['uid'] == user['uid'] or not other.get('backhome', {}).get('starter_claimed'):
                 continue
-            if request['battle_type'] == 1 and other['uid'] not in user.get('friends', []):
+            if friends is not None and other['uid'] not in friends:
                 continue
             data = backhome_state(other)['idol']
             if data['defend_hero_id_list']:

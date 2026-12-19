@@ -42,7 +42,7 @@ def _gift_box_pool() -> tuple[int, ...]:
 
 
 def use_items(user: dict, request: dict) -> dict:
-    """整批校验后消耗库存，按本机配置发放体力、礼包和自选奖励。"""
+    """整批校验后消耗库存，按本机配置发放体力、礼包、中秋掉落和自选奖励。"""
     costs, rewards, trials = [], [], []
     has_gift_box = False
     now = int(time.time())
@@ -84,7 +84,7 @@ def use_items(user: dict, request: dict) -> dict:
                 raise ValueError('自选礼包选项无效')
             item_id, amount = params[selected[0]-1]
             rewards.append({'id': item_id, 'num': amount*num})
-        elif subtype == 507:
+        elif subtype in (507, 512):
             if selected or not params or not drop_config(params[0]):
                 raise ValueError('随机礼包掉落配置无效')
             rewards.extend(roll_drops(drop_config(params[0]), num))
@@ -106,6 +106,9 @@ def use_items(user: dict, request: dict) -> dict:
     reward_items = sorted(totals.items(), key=lambda pair: str(pair[0])) if has_gift_box else totals.items()
     rewards = [{'id': i, 'num': n} for i, n in reward_items]
     grant_rewards(user, rewards)
+    if any(cost['id'] == 30052 for cost in costs):
+        from .moon_cake import collect_moon_gift
+        collect_moon_gift(user, rewards)
     for trial in trials:
         rewards.append({'id': trial['id'], 'num': 1, 'time_valid': grant_trial_item(user, trial, now)})
     return {'result': 0, 'drop_list': rewards}

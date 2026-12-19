@@ -1,6 +1,5 @@
 """使用真实战斗统计推进同调任务、熟练度和连携奥义培养条件。"""
 
-from .gameplay_protocol import read_client_data
 from .hero_affinity import exchange_data
 from .hero_training_data import owned_hero, total_skill_level, training_catalog
 
@@ -76,18 +75,18 @@ def combo_battle_condition(user: dict, battle: dict, condition: dict) -> bool:
     return condition['condition_type'] == 5
 
 
+def training_battle_roles(common: dict) -> set[int]:
+    """按实际角色编号去重，让试用模板的结算和培养推送使用同一身份。"""
+    from .battle_data import _resolve_battle_hero_id
+    return {_resolve_battle_hero_id(member['hero_id'], member.get('hero_type', 1))
+            for member in common['hero_list'] if member['hero_id']}
+
+
 def complete_training_battle(user: dict, battle: dict, times: int) -> None:
     """胜利结算仅调用一次；native统计38/39/40的值是完成同调任务的角色ID。"""
     common, info = battle['common'], battle['reported']['info']
     records = dict(zip(info.get('14', []), info.get('15', [])))
-    selected = set()
-    for member in common['hero_list']:
-        hero_id = member['hero_id']
-        if not hero_id:
-            continue
-        if member.get('hero_type', 1) == 2:
-            hero_id = read_client_data(f"(require('HeroStandardSystemCfg')[{int(hero_id)}] or {{}}).hero_id or 0")
-        selected.add(hero_id)
+    selected = training_battle_roles(common)
     for hero in user.get('heroes', []):
         if hero['id'] in selected and hero.get('unlock', 1):
             hero['clear_times'] = hero.get('clear_times', 0) + times
@@ -111,9 +110,9 @@ def training_battle_pushes(user: dict) -> list[tuple]:
     battle = user.get('battle_session', {})
     if not battle or not battle.get('settlement') or battle['reported']['result'] != 1:
         return []
-    ids = {h['hero_id'] for h in battle['common']['hero_list'] if h['hero_id']}
+    ids = training_battle_roles(battle['common'])
     rows = hero_info_data(user)['hero_info_list']
-    pushes = [(14007, {'hero': h}) for h in rows if h['hero_base_info']['id'] in ids]
+    pushes = [(14007, {'hero': h}) for h in rows if h['unlock'] and h['hero_base_info']['id'] in ids]
     combo = battle['common'].get('cooperate_unique_skill_id', 0)
     if str(combo) in user.get('combo_skills', {}):
         pushes.append((73003, {'skill': combo_info(user, combo)}))

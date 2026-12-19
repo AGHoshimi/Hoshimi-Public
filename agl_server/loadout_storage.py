@@ -29,6 +29,33 @@ def chip_config(chip_id: int) -> dict:
     return read_client_data(f"require('ChipCfg')[{int(chip_id)}] or {{}}")
 
 
+@lru_cache(maxsize=1)
+def _chip_limit() -> int:
+    """按当前客户端配置限制管理喵可装备的辅助芯片数量。"""
+    return read_client_data("require('GameSetting').ai_secondary_chip_equip_num.value[1]")
+
+
+def validate_chip_scheme(user: dict, request: dict) -> None:
+    """客户端成功回调按方案替换芯片，服务端只校验已解锁的管理喵和方案。"""
+    chips = user.get('chips', {})
+    kernel = request['kernel_chip_id']
+    if kernel not in chips.get('unlock_kernel_chip', []) or chip_config(kernel).get('type_id') != 1:
+        raise ValueError('管理喵未解锁')
+    proposal = next((p for p in chips.get('proposals', []) if p['id'] == request['proposal_id']), None)
+    if not proposal:
+        raise ValueError('芯片方案不存在')
+    _validate_secondary_chips(chips, proposal.get('secondary', []))
+
+
+def _validate_secondary_chips(chips: dict, ids: list) -> None:
+    """保存和启用方案时共用辅助芯片类型、数量和解锁条件。"""
+    if len(ids) > _chip_limit() or len(set(ids)) != len(ids):
+        raise ValueError('芯片方案数量超限或重复')
+    for i in ids:
+        if i not in chips.get('unlock_secondary_chip', []) or chip_config(i).get('type_id') != 2:
+            raise ValueError('方案芯片未解锁')
+
+
 def validate_equips(user: dict, rows: list[dict]) -> None:
     """保存方案前校验刻印拥有关系、重复和槽位。"""
     inventory = {e['equip_id']: e for e in equipment_data(user)['equip_list']}
@@ -134,9 +161,7 @@ def loadout_request(user: dict, command: int, request: dict) -> dict:
             proposals = chips.setdefault('proposals', [])
             proposal = next((p for p in proposals if p['id'] == request['id']), None)
             if command == 50008:
-                ids = request['secondary']
-                if len(set(ids)) != len(ids) or any(i not in chips.get('unlock_secondary_chip', []) for i in ids):
-                    raise ValueError('方案芯片未解锁或重复')
+                _validate_secondary_chips(chips, request['secondary'])
                 if not request['name'].strip() or request['id'] <= 0:
                     raise ValueError('芯片方案编号或名称无效')
                 if proposal:

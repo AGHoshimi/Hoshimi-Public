@@ -52,6 +52,23 @@ def initial_config() -> dict:
     end)()''')
 
 
+def finish_guide(user: dict, guide_id: int, weak: bool) -> bool:
+    """校验引导目录，只在新增完成记录时更新存档，缺省旧档沿用登录推送的列表。"""
+    from .proto_bridge import ALL_GUIDE_IDS, ALL_WEAK_GUIDE_IDS
+
+    catalog = 'weak_guides' if weak else 'guides'
+    if guide_id not in initial_config()[catalog]:
+        raise ValueError('引导编号无效')
+    key = 'finished_' + catalog
+    previous = user.get(key)
+    if previous is None:
+        previous = ALL_WEAK_GUIDE_IDS if weak else ALL_GUIDE_IDS
+    if guide_id in map(int, previous):
+        return False
+    user[key] = [*previous, guide_id]
+    return True
+
+
 def new_account_defaults() -> dict:
     """普通注册账号使用初始朝约、零库存和零星记录；剧情入口另行全解锁。"""
     cfg = initial_config()

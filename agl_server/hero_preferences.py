@@ -10,6 +10,25 @@ from .skin_scene_data import active_trials, skin_available, usable_skin_catalog
 
 HERO_COMMANDS = {14028, 14038, 14040, 14046, 14106, 14108, 14114, 71116,
                  13012, 13016, 13018, 13026, 13054, 14102, 14104, 71106, 71108, 71114}
+ADMIN_ID = 1001
+ADMIN_WHITE_SKIN = 100102
+
+
+def admin_skin_data(user: dict) -> dict:
+    """管理员的两套常服永久可用，旧存档缺省使用幻夜黑。"""
+    selected = ADMIN_WHITE_SKIN if user.get('admin_skin') == ADMIN_WHITE_SKIN else 0
+    return {'player_info_list': [{'id': ADMIN_ID, 'using_skin': selected,
+            'unlocked_skin': [{'skin_id': ADMIN_ID, 'time': 0}, {'skin_id': ADMIN_WHITE_SKIN, 'time': 0}]}]}
+
+
+def select_admin_skin(user: dict, player_id: int, skin_id: int) -> bool:
+    """客户端用 0 表示默认常服，管理员选择独立于修正者皮肤库存。"""
+    if player_id != ADMIN_ID or skin_id not in (0, ADMIN_WHITE_SKIN):
+        raise ValueError('管理员或常服无效')
+    if user.get('admin_skin', 0) == skin_id:
+        return False
+    user['admin_skin'] = skin_id
+    return True
 
 
 def hero_info_data(user: dict) -> dict:
