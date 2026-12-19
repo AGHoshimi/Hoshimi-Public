@@ -62,6 +62,8 @@ TCP_GATEWAY_PORT = int(os.getenv("AGL_TCP_PORT", "5001"))
 # ---------------------------------------------------------
 # 4. 客户端版本与热更新配置
 # ---------------------------------------------------------
+# 按服务部署平台选择登录规则，客户端请求不能自行切换注册方式。
+CLIENT_PLATFORM = os.getenv("AGL_CLIENT_PLATFORM", "pc")
 CLIENT_VERSION = os.getenv("AGL_CLIENT_VERSION", "307")
 CLIENT_VERSION_NAME = os.getenv("AGL_CLIENT_VERSION_NAME", "v5.2.0")
 HOTFIX_BASE_URL = os.getenv("AGL_HOTFIX_URL", f"http://127.0.0.1:{HTTP_PROXY_PORT}/hotfix/")
@@ -88,6 +90,8 @@ except ImportError:
 def validate_environment() -> tuple[bool, list[str]]:
     """验证当前运行环境及必要依赖，返回 (是否通过, 错误/警告信息列表)。"""
     issues = []
+    if CLIENT_PLATFORM not in ('pc', 'android'):
+        issues.append('[错误] AGL_CLIENT_PLATFORM 必须为 pc 或 android。')
     if RESOURCE_DOWNLOAD_MODE not in ('direct', 'proxy'):
         issues.append('[错误] AGL_RESOURCE_MODE 必须为 direct 或 proxy。')
     if SDK_ENVIRONMENT not in ('prod', 'aud', 'hoshimi'):

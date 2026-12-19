@@ -7,6 +7,8 @@ import secrets
 from urllib.parse import parse_qs, urlsplit
 import json
 
+import config
+
 PASSWORD_ITERATIONS = 210_000
 
 
@@ -71,7 +73,8 @@ def sdk_result(user: dict = None, error: str = '', mix: bool = False) -> dict:
     """按客户端 SDK 格式返回认证成功或可显示的中文错误。"""
     if error:
         return {'code': 1, 'errorCode': '1', 'message': error, 'errorMsg': error, 'data': None}
-    data = {'userId': sdk_user_id(user), 'phone': user['account'], 'nickName': user['account'],
+    phone = str(user['uid']) if config.CLIENT_PLATFORM == 'android' else user['account']
+    data = {'userId': sdk_user_id(user), 'phone': phone, 'nickName': user['account'],
             'token': user['token'], 'realNameValid': True, 'adult': True,
             'guest': False, 'indulgeLimitStatus': '0', 'regionNo': '86'}
     if mix:
@@ -111,7 +114,11 @@ def sdk_authenticate(line: str, body: bytes, headers: dict, manager) -> dict:
             return sdk_result(user, mix=path.startswith('/mix-sdk-api/'))
         if path.startswith('/sdk-api/') and action in ('login', 'loginByLoginName'):
             account = values.get('username') or values.get('loginName') or ''
+            if config.CLIENT_PLATFORM == 'android':
+                return sdk_result(manager.authenticate_uid_password(account or values.get('phone'), sdk_password(values)))
             return sdk_result(manager.authenticate_password(account, sdk_password(values)))
+        if config.CLIENT_PLATFORM == 'android':
+            raise ValueError('请选择密码登录，输入 UID 和密码；新账号请在 Hoshimi 伴侣中创建')
         raise ValueError('私服请使用密码登录；新账号会自动注册')
     except (ValueError, TypeError) as error:
         return sdk_result(error=str(error))
