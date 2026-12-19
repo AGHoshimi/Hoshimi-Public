@@ -131,6 +131,7 @@ $env:AGL_HOST = '127.0.0.1'
 | `AGL_TOLUA_PATH` | 由客户端路径推导 | 64 位 `tolua.dll` 路径 |
 | `AGL_HOST` | `0.0.0.0` | 服务端监听 IP（本机单人玩建议改 `127.0.0.1`） |
 | `AGL_HTTP_PORT` | `8080` | HTTP/CONNECT 登录网关与 GM 端口 |
+| `AGL_CLIENT_PLATFORM` | `pc` | `CLIENT_PLATFORM` 控制本地账号策略。默认按账号名登录并自动注册。设为 `android` 时仅按已有 UID 登录，允许伴侣通过本机 GM 的 `create_account` 操作建号。此设置仅切换账号策略。 |
 | `AGL_TCP_PORT` | `5001` | 游戏 TCP 逻辑网关 & UDP 战斗端口 |
 | `AGL_SDK_ENVIRONMENT` | `prod` | 网关返回的 SDK 环境名；允许 `prod`、`aud`、`hoshimi`，客户端须包含对应环境资产；非法值启动报错 |
 | `AGL_ENABLE_HTTPS` | `0` | 是否启用旧版 HTTPS 模式（`1` 为开启） |
