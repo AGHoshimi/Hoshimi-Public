@@ -145,37 +145,41 @@ class UserManager:
             uid = meta.get("next_uid", 10001)
             meta["next_uid"] = uid + 1
 
-            now_ts = int(time.time())
             if not token:
                 token = secrets.token_urlsafe(32)
-
-            nick = default_nick if default_nick else (account if account else f"User_{uid}")
-
-            user_data = {
-                "uid": uid,
-                "account": account,
-                "token": token,
-                "nick": nick,
-                "level": 80,
-                "exp": 0,
-                "gold": 99999999,
-                "diamond": 999999,
-                "stamina": 240,
-                "icon": 1084,
-                "icon_frame": 2001,
-                "custom_stickers": list(DEFAULT_STICKERS),
-                "created_at": now_ts,
-                "last_login_at": now_ts
-            }
-            if account.casefold() != 'developer':
-                from .account_defaults import new_account_defaults
-                user_data.update(new_account_defaults())
-
+            user_data = self._initial_account(uid, account, token, default_nick)
             accounts[account] = uid
             tokens[token] = uid
             self._save_meta(meta)
             self._save_json(USERS_DIR / f"{uid}.json", user_data)
             return user_data
+
+    @staticmethod
+    def _initial_account(uid: int, account: str, token: str, default_nick: Optional[str] = None) -> dict:
+        """统一构造初始存档，伴侣建号时不签发游戏登录令牌。"""
+        now_ts = int(time.time())
+        nick = default_nick if default_nick else (account if account else f"User_{uid}")
+
+        user_data = {
+            "uid": uid,
+            "account": account,
+            "token": token,
+            "nick": nick,
+            "level": 80,
+            "exp": 0,
+            "gold": 99999999,
+            "diamond": 999999,
+            "stamina": 240,
+            "icon": 1084,
+            "icon_frame": 2001,
+            "custom_stickers": list(DEFAULT_STICKERS),
+            "created_at": now_ts,
+            "last_login_at": now_ts
+        }
+        if account.casefold() != 'developer':
+            from .account_defaults import new_account_defaults
+            user_data.update(new_account_defaults())
+        return user_data
 
     def read_social_user(self, uid: int) -> Optional[dict]:
         """只读独立账号副本，查询公开资料时不触发目标账号的存档修复和周期刷新。"""
@@ -214,33 +218,82 @@ class UserManager:
                     self.save_user(user)
             return user
 
-    def authenticate_password(self, account: str, password: str) -> Dict[str, Any]:
-        """校验已有密码或自动注册；旧无密码存档首次登录时绑定密码。"""
+    @staticmethod
+    def _validated_account(account: str, password: str) -> str:
+        """校验电脑端登录和伴侣建号共用的账号名、密码。"""
         if not isinstance(account, str) or not account.strip() or len(account.strip()) > 64:
             raise ValueError('账号须为 1 至 64 个字符')
         account = account.strip()
         if any(ord(char) < 32 for char in account) or not isinstance(password, str) or not 1 <= len(password) <= 256:
             raise ValueError('账号或密码格式错误，密码须为 1 至 256 个字符')
+        return account
+
+    def create_local_account(self, account: str, password: str) -> int:
+        """为伴侣分配普通账号，首次写入即绑定密码，不登录或覆盖已有账号。"""
+        account = self._validated_account(account, password)
+        with self._lock:
+            meta = self.get_meta()
+            names = {name.casefold() for name in meta['accounts']}
+            if account.casefold() == 'developer' or account.casefold() in names:
+                raise ValueError('账号名已存在，请换一个账号名')
+            uid = meta['next_uid']
+            if uid <= 10001 or (USERS_DIR / f'{uid}.json').exists():
+                raise ValueError('账号 UID 分配异常，请检查存档')
+            user = self._initial_account(uid, account, '')
+            user['password_auth'] = password_record(password)
+            user['last_login_at'] = 0
+            meta['accounts'][account] = uid
+            meta['next_uid'] = uid + 1
+            self.save_user(user)
+            self._save_meta(meta)
+            return uid
+
+    def authenticate_uid_password(self, value: str, password: str) -> dict:
+        """仅允许安卓按数字 UID 登录已登记的存档，不回退到账号名注册。"""
+        if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+            raise ValueError('请在手机号栏输入数字 UID')
+        digits = value.lstrip('0')
+        if not digits or len(digits) > 19 or int(digits) >= 2**63:
+            raise ValueError('请在手机号栏输入数字 UID')
+        if not isinstance(password, str) or not 1 <= len(password) <= 256:
+            raise ValueError('密码须为 1 至 256 个字符')
+        uid = int(digits)
+        with self._lock:
+            meta = self.get_meta()
+            user = self.get_user_by_uid(uid)
+            if not user or user.get('uid') != uid or str(meta['accounts'].get(user.get('account'))) != str(uid):
+                raise ValueError('UID 不存在，请在 Hoshimi 伴侣中查看或新建账号')
+            if not user.get('password_auth') and (uid != 10001 or user['account'].casefold() != 'developer'):
+                raise ValueError('该账号尚未绑定密码')
+            return self._login_with_password(meta, user, password)
+
+    def authenticate_password(self, account: str, password: str) -> Dict[str, Any]:
+        """保留电脑端按账号名登录或自动注册的行为。"""
+        account = self._validated_account(account, password)
         with self._lock:
             meta = self.get_meta()
             account = next((name for name in meta['accounts'] if name.casefold() == account.casefold()), account)
             uid = meta['accounts'].get(account)
             user = self.get_user_by_uid(uid) if uid else None
-            if user and user.get('password_auth') and not password_matches(password, user['password_auth']):
-                raise ValueError('账号或密码错误')
             if not user:
                 user = self.get_or_create_user(account)
                 meta = self.get_meta()
-            if not user.get('password_auth'):
-                user['password_auth'] = password_record(password)
-            meta['tokens'].pop(user.get('token'), None)
-            user['token'] = secrets.token_urlsafe(32)
-            user['nick'] = user['account']
-            user['last_login_at'] = int(time.time())
-            meta['tokens'][user['token']] = user['uid']
-            self.save_user(user)
-            self._save_meta(meta)
-            return user
+            return self._login_with_password(meta, user, password)
+
+    def _login_with_password(self, meta: dict, user: dict, password: str) -> dict:
+        """在账号锁内验证或首次绑定密码，轮换令牌并先写存档再更新索引。"""
+        if user.get('password_auth') and not password_matches(password, user['password_auth']):
+            raise ValueError('账号或密码错误')
+        if not user.get('password_auth'):
+            user['password_auth'] = password_record(password)
+        meta['tokens'].pop(user.get('token'), None)
+        user['token'] = secrets.token_urlsafe(32)
+        user['nick'] = user['account']
+        user['last_login_at'] = int(time.time())
+        meta['tokens'][user['token']] = user['uid']
+        self.save_user(user)
+        self._save_meta(meta)
+        return user
 
     def authenticate_token(self, token: str) -> Optional[Dict[str, Any]]:
         """只接受已绑定密码且与存档一致的有效随机令牌。"""
