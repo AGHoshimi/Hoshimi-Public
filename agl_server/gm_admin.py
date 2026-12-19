@@ -5,10 +5,10 @@ from io import StringIO
 import ipaddress
 import json
 from pathlib import Path
-from config import BASE_DIR
 import time
 from urllib.parse import urlsplit, parse_qs
 
+import config
 from .account_unlocks import unlock_developer, illustrated_data
 from .communications import send_mail, announcement_store, save_announcement
 from .currency_data import materialize_currencies, build_currency_balances
@@ -17,7 +17,7 @@ from .item_catalog import item_catalog
 from . import protocol_coverage
 from . import user_storage
 
-WEB_DIR = BASE_DIR / 'gm_web'
+WEB_DIR = config.BASE_DIR / 'gm_web'
 
 
 def backup_dir():
@@ -229,6 +229,11 @@ def gm_response(request_line, body, headers, peer, sync_account, sync_notice, on
         action, uid = values.get('action'), values.get('uid', 10001)
         if type(uid) is not int or uid < 0:
             raise ValueError('UID 无效')
+        if action == 'create_account' and config.CLIENT_PLATFORM == 'android':
+            uid = manager.create_local_account(values.get('account'), values.get('password'))
+            message = f'已新建账号，UID {uid}'
+            audit(manager, action, uid, message)
+            return response({'uid': uid, 'message': message})
         if action == 'activity_periods':
             from .activity_periods import PERIOD_NAMES, period_activity_pushes, save_period_settings
             save_period_settings(manager, values.get('hours'))
