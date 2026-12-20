@@ -292,17 +292,16 @@ def advance_regression_tasks(user, condition, amount, parameter):
     return changed
 
 
-def regression_pushes(user):
-    """分别下发旧版与新版回归，保留各自的签到编号和次数语义。"""
-    pushes = legacy_regression_pushes(user)
+def modern_regression_pushes(user):
+    """依次下发有效回归周期的签到和抽取状态."""
     state = active_regression(user)
     if not state:
-        return pushes
+        return []
     data = {key: state[key] for key in ('end_timestamps', 'return_vs_id', 'return_level',
                                         'left_day', 'received_sign_list', 'pic_sign')}
     data.update(receive_sign_index=state['sign_days'] - len(state['received_sign_list']),
                 mul_times=0, find_time=state.get('find_time', 0), open_draw_sign=False)
-    return pushes + [(62011, data), (62019, {'other_sign': False, 'draw_over_sign': False})]
+    return [(62011, data), (62019, {'other_sign': False, 'draw_over_sign': False})]
 
 
 def retrieve_regression_items(user, state):

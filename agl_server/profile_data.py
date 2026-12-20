@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import date
+from functools import lru_cache
 import time
 
 from .gameplay_protocol import decode_message, read_client_data
@@ -48,14 +49,56 @@ def switch_poster_girl(user: dict, hero_id: int, previous: int | None = None) ->
     update_task_progress(user, 118)
 
 
+@lru_cache(maxsize=1)
+def _skin_portraits() -> dict[int, tuple[int, int]]:
+    """只收录客户端物品表中存在的角色和换装头像."""
+    rows = read_client_data('''(function()
+        local skins,items,extra=require('SkinCfg'),require('ItemCfg'),require('ItemCfg2')
+        local rows={}
+        for _,id in ipairs(skins.all) do
+            local skin=skins[id]
+            local icon=items[skin.portrait] or extra[skin.portrait]
+            if icon and icon.type==11 then
+                rows[#rows+1]={id=id,hero=skin.hero,icon=skin.portrait}
+            end
+        end
+        return rows
+    end)()''')
+    return {row['id']: (row['hero'], row['icon']) for row in rows}
+
+
+def _owned_portraits(user: dict) -> list[int]:
+    """为旧档和批量解锁的角色恢复头像, 不计入试用皮肤."""
+    catalog = _skin_portraits()
+    icons = {}
+    for hero in user.get('heroes') or []:
+        if not hero.get('unlock', True):
+            continue
+        hero_id = int(hero['id'])
+        for skin in (hero_id, *(hero.get('skins') or [])):
+            entry = catalog.get(int(skin))
+            if entry and entry[0] == hero_id:
+                icons[entry[1]] = None
+    for skin in user.get('owned_skins') or []:
+        entry = catalog.get(int(skin))
+        if entry:
+            icons[entry[1]] = None
+    return list(icons)
+
+
 def profile_data(user: dict) -> dict:
-    """以客户端有效默认值补齐名片，再恢复已保存的选择和布局。"""
+    """以客户端有效默认值补齐名片, 再恢复已保存的选择和布局."""
     result = decode_message(32009, get_bridge().encode_sc_32009(), 'sc')
     result.update(deepcopy(user.get('profile', {})))
     result['poster_background_list'] = [row for row in result['poster_background_list']
                                       if not row['lasted_time'] or row['lasted_time'] > int(time.time())]
     result['icon'] = user.get('portrait', result['icon'])
     result['icon_frame'] = user.get('icon_frame', result['icon_frame'])
+    # PC 也会在头像页读取首个游戏图标. 旧档可能显式保存了空列表.
+    if result.get('game_icon') is None:
+        result['game_icon'] = []
+    if not any(int(row['id']) == 12001 for row in result['game_icon']):
+        result['game_icon'].append({'id': 12001, 'lasted_time': 0, 'obtain_time': 0})
     frames = {entry['id'] for entry in result['icon_frame_list']}
     for item in user.get('unlocked_frames', []):
         if item not in frames:
@@ -71,6 +114,9 @@ def profile_data(user: dict) -> dict:
                 for row in rows:
                     if row['id'] in items:
                         row['lasted_time'] = 0
+    portraits = {int(row['id']) for row in result['icon_list']}
+    result['icon_list'].extend({'id': icon, 'lasted_time': 0, 'obtain_time': 0}
+                               for icon in _owned_portraits(user) if icon not in portraits)
     scenes = {row['id']: row for row in result['poster_background_list']}
     # 存档 JSON 的插入顺序在 Go 侧 dictionary 中不可恢复，两侧统一按场景编号
     # 升序追加，避免同一账号下 poster_background_list 的 repeated 字段顺序漂移。

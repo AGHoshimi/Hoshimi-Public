@@ -11,6 +11,7 @@ import zlib
 from config import (
     BASE_DIR,
     CERT_FILE,
+    CLIENT_PLATFORM,
     KEY_FILE,
     HOST,
     HTTP_PROXY_PORT,
@@ -29,7 +30,7 @@ from . import protocol_coverage
 from .push_data import SHOP_GOODS_NOREFRESH
 from .currency_data import build_currency_balances, materialize_currencies
 from .sign_progress import SIGN_COMMANDS, sign_request, sign_pushes, initialize_sign
-from .regression import initialize_regression, regression_pushes, regression_request
+from .regression import initialize_regression, legacy_regression_pushes, modern_regression_pushes, regression_request
 from .big_month_card import BIG_MONTH_CARD_COMMANDS, big_month_card_data, big_month_card_request
 from .monthly_card import MONTHLY_CARD_COMMANDS, monthly_card_request
 from .account_unlocks import unlock_developer, illustrated_data, scene_view_data
@@ -1033,7 +1034,8 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 (52001, encode_message(52001, illustrated_data(user)), 0, 0.0),
                 *[(c, encode_message(c, v), 0, 0.0) for c, v in pictures],
                 (52025, encode_message(52025, {'hero_race_collect': collection_rows(user)}), 0, 0.0),
-                *[(c, encode_message(c, v), 0, 0.0) for c, v in sign_pushes(user) + regression_pushes(user) + chapter_map_pushes(user)],
+                *[(c, encode_message(c, v), 0, 0.0)
+                  for c, v in sign_pushes(user) + legacy_regression_pushes(user) + chapter_map_pushes(user)],
                 (12011, bridge.encode_sc_12011(user.get('finished_guides')), 0, 0.0),
                 (12111, bridge.encode_sc_12111(user.get('finished_weak_guides')), 0, 0.0),
                 # 该推送只需要登录用户自身的字段；session 为 None 的探测路径没有会话对象，
@@ -1063,6 +1065,8 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in skin_discount_gift_pushes(user, activities)],
                 (20009, encode_message(20009, shop_stock(user)), 0, 0.0),
+                # 62011 的红点回调会立即读取回归商店, 必须等 20009 初始化库存.
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in modern_regression_pushes(user)],
                 (10501, bridge.encode_sc_10501(), 0, 0.0),
                 (10201, bridge.encode_sc_10201(), 0, 0.0),
             ]
@@ -1236,6 +1240,10 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     # 邮件回调自行更新缓存；30001 会重新查询列表并丢失已加载的正文。
                     if cmd == 30004:
                         pushes = inventory_pushes(user)
+                        # 装饰归属由 32009 初始化, 背包推送不会更新头像页.
+                        if any(user.get(key) != session.user_data.get(key)
+                               for key in ('unlocked_frames', 'unlocked_decorations', 'owned_skins')):
+                            pushes.append((32009, profile_snapshot(user)))
                 elif cmd in (24062, 24064, 24066, 24068):
                     # 回溯通知须先到达，客户端回调随后更新当前位置和事件。
                     resp_before = [(24061, encode_message(24061, chapter_map_pushes(user)[0][1]))]
@@ -2774,10 +2782,11 @@ def route_http_response(req_str: str, req_body: bytes = b"", headers: dict = Non
         resp_obj = {"code": 1, "errorCode": "1", "message": "本地服务未提供电话地区列表",
                     "errorMsg": "本地服务未提供电话地区列表", "data": []}
     elif path == "/sdk-api/pass/syscfg/getIndulgeLimitCfgInfo":
-        # 延续本地成年模拟账号；SDK 将 data 作为 JSON 字符串解析并直接比较状态字段。
-        resp_obj = {"code": 0, "errorCode": "0", "message": "success", "data": json.dumps({
-            "realNameTip": "", "realNameStatus": "off", "indulgeTimeStatus": "off",
-            "indulgeRechargeStatus": "off"})}
+        # PC SDK 将 data 直接反序列化为对象, 安卓保留原有的 JSON 字符串格式.
+        limits = {"realNameTip": "", "realNameStatus": "off", "indulgeTimeStatus": "off",
+                  "indulgeRechargeStatus": "off"}
+        resp_obj = {"code": 0, "errorCode": "0", "message": "success",
+                    "data": json.dumps(limits) if CLIENT_PLATFORM == "android" else limits}
     elif path == "/mix-sdk-api/pass/sys/oaidCert/get":
         # SDK 按字符串解析证书；明确失败后沿既有回调继续，不缓存或校验伪造证书。
         resp_obj = {"code": 1, "errorCode": "1", "message": "本地服务未提供 OAID 证书",
