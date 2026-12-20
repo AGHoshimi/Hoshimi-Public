@@ -32,7 +32,7 @@ def advance_activity_task(tasks: dict, task_id: int, value: int) -> bool:
 
 
 def refresh_task_periods(user: dict, now: int | None = None) -> None:
-    """按业务日与周重置任务和邀约次数，携友同行只重置 205 类任务。"""
+    """按业务日与周重置任务和邀约次数, 预览只重置 401 类每日任务."""
     from .gameplay_data import _RECALL_TASK_ACTIVITY, client_catalog
     day = business_day(int(time.time()) if now is None else now)
     if 'invite_plot' in user:
@@ -44,6 +44,11 @@ def refresh_task_periods(user: dict, now: int | None = None) -> None:
     for kind, current in periods.items():
         key = str(kind)
         if key in saved and saved[key] != current:
+            if kind == 6 and tasks:
+                from .preview_task import preview_task_catalog
+                for cfg in preview_task_catalog()['by_id'].values():
+                    if cfg['type'] == 401:
+                        tasks.pop(str(cfg['id']), None)
             for cfg in client_catalog()['tasks']:
                 daily = kind == 6 and cfg['type'] == 3001 and cfg['activity_id'] in _DAILY_ACTIVITIES
                 recall = kind == 6 and cfg['type'] == 205 and cfg['activity_id'] == _RECALL_TASK_ACTIVITY

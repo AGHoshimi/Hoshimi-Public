@@ -86,15 +86,19 @@ STAGE_CONFIGS = {
     41: 'BattleSequentialBattleStageCfg',
     40: 'BattleEquipBreakThroughMaterialStageCfg', 1003: 'BattleAbyssCfg',
     1006: 'BattleAdvanceTestStageCfg', 52: 'BattlePolyhedronStageCfg',
-    78: 'BattleRogueTeamStageCfg', 57: 'BattleHeartDemonStageCfg',
+    78: 'BattleRogueTeamStageCfg', 56: 'BattleSailGameStageCfg', 57: 'BattleSoloHeartDemonCfg',
     1002: 'BattleDamageTestCfg', 67: 'BattleCoreVerificationCfg',
     68: 'BattleHeroEnhanceCfg',
     15: 'BattleChessStageCfg',
     1009: 'BattleActivityAdvanceMonsterTestCfg',
     82: 'BattleMultiHeartDemonCfg',
+    88: 'BattleCoreVerificationClCfg',
+    90: 'BattleCoreVerificationCl2Cfg',
+    91: 'BattleCoreVerificationCl3Cfg',
     93: 'BattleCoreVerificationCl4Cfg',
     61: 'BattleActivityRouletteCfg',
     65: 'BattleActivityCelebrationCfg',
+    69: 'BattleActivityReforgeCfg',
 }
 
 
@@ -157,7 +161,7 @@ def stage_config(stage_type: int, stage_id: int) -> dict:
 
 
 def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, dict]:
-    """校验关卡、天父试用队伍及难度，解析回廊序号并固定惑山行纪日期。"""
+    """校验关卡, 期次与队伍, 固定挑战词缀, 航次及惑山行纪日期."""
     common = deepcopy(request['common_info'])
     if common['type'] in (11, 35):
         from .mythic_advance import prepare_mythic_battle
@@ -193,6 +197,13 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
         cfg = stage_config(35, stage_id)
     else:
         actual_dest = common['dest']
+        if common['type'] == 56:
+            from .sail_game import sail_battle
+            actual_dest, sail_serial = sail_battle(user, common)
+        if common['type'] == 57:
+            from .solo_heart_demon import check_solo_heart_battle
+            check_solo_heart_battle(user, common, actual_dest)
+            common['activity_id'] = user['solo_heart_demon']['open_edition']
         if common['type'] == 18:
             from .demon_challenge import prepare_demon_challenge
             actual_dest = prepare_demon_challenge(user, common)
@@ -202,6 +213,9 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
         if common['type'] == 23:
             from .first_pass import prepare_first_pass_battle
             actual_dest = prepare_first_pass_battle(user, common)['stage']
+        if common['type'] == 69:
+            from .reforge import prepare_reforge_battle
+            actual_dest = prepare_reforge_battle(user, common)['stage']
         if common['type'] == 34:
             from .activity_race import prepare_activity_race
             actual_dest = prepare_activity_race(user, common)
@@ -291,6 +305,9 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
     if common['type'] == 82:
         from .mult_heart_demon import validate_demon_battle
         validate_demon_battle(user, common)
+    if common['type'] in (88, 90, 91):
+        from .core_challenge import prepare_core_challenge
+        core_challenge = prepare_core_challenge(user, common)
     if common['type'] == 93:
         from .neural_matrix import prepare_neural_battle
         neural = prepare_neural_battle(user, request)
@@ -362,6 +379,8 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
     user['last_battle_id'] = battle_id
     battle = {'id': battle_id, 'started': now, 'common': common, 'config': cfg,
               'reported': None, 'settlement': None, 'max_times': max_times}
+    if common['type'] == 56:
+        battle['sail_serial'] = sail_serial
     if common['type'] in (19, 45, 1009):
         battle['affix_select'] = affix_select
     if common['type'] == 41:
@@ -383,6 +402,8 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
         battle['rogue_serial'] = user['rogue_team']['run']['serial']
     if common['type'] == 92:
         battle['hodur'] = hodur
+    if common['type'] in (88, 90, 91):
+        battle['core_challenge'] = core_challenge
     if common['type'] == 93:
         battle['neural'] = neural
     if common['type'] == 35:
@@ -436,7 +457,7 @@ def start_story(request: dict, user: dict | None = None) -> dict:
 
 
 def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
-    """先校验玩法再重放或结算，天父按累计伤害判定击杀，回廊及惑山行纪按各自首通发奖。"""
+    """重放前校验期次和重置序号, 按开战快照结算挑战, 航海收益暂存到终点."""
     if not battle or battle['id'] != battle_id:
         raise ValueError('战斗 ID 不匹配')
     if battle.get('period_expired'):
@@ -450,6 +471,12 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
     if battle['common']['type'] == 23:
         from .first_pass import validate_first_pass_battle
         validate_first_pass_battle(user, battle)
+    if battle['common']['type'] == 69:
+        from .reforge import validate_reforge_battle
+        validate_reforge_battle(user, battle)
+    if battle['common']['type'] == 57:
+        from .solo_heart_demon import check_solo_heart_battle
+        solo_difficulty = check_solo_heart_battle(user, battle['common'], battle['config']['id'])
     if battle['common']['type'] == 79:
         from .kali import check_kali_battle
         check_kali_battle(user, battle['common'], battle['config']['id'])
@@ -506,6 +533,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
     if battle['common']['type'] == 78:
         from .rogue_team import validate_rogue_battle
         validate_rogue_battle(user, battle)
+    if battle['common']['type'] in (88, 90, 91):
+        from .core_challenge import validate_core_challenge
+        challenge_context = validate_core_challenge(user, battle)
     if battle['common']['type'] == 93:
         from .neural_matrix import validate_neural_settlement
         validate_neural_settlement(user, battle)
@@ -529,6 +559,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
     common = battle['common']
     if common['type'] == 83:
         result = settle_week_boss(user, challenge, result, info)
+    if common['type'] in (88, 90, 91):
+        from .core_challenge import finish_core_challenge
+        finish_core_challenge(user, battle, challenge_context)
     if common['type'] == 93:
         from .neural_matrix import settle_neural_battle
         result = settle_neural_battle(user, battle)
@@ -548,6 +581,12 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
             raise ValueError('谧光旧战斗缺少路线信息，请重新进入关卡')
         if battle['hodur']['serial'] != hodur_serial(user, battle['hodur']['chapter']):
             raise ValueError('谧光路线已重置，本场战斗不能结算')
+    if common['type'] == 56:
+        from .sail_game import finish_sail_battle
+        finish_sail_battle(user, battle, win)
+    if common['type'] == 57:
+        from .solo_heart_demon import complete_solo_heart_battle
+        complete_solo_heart_battle(user, solo_difficulty, result, info)
     seconds = info['2'] // 1000 if '2' in info else max(0, int(time.time()) - battle['started'])
     if common['type'] == 78:
         from .rogue_team import complete_rogue_battle
@@ -590,7 +629,7 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
             achieved = value >= need
         stars.append({'star_id': index, 'now_progress': value, 'need_progress': need,
                       'is_achieve': int(win and achieved)})
-    progress_dest = (battle['config']['id'] if common['type'] in (20, 21, 27, 34, 35, 65) or (common['type'] == 74 and common['dest'] == 0)
+    progress_dest = (battle['config']['id'] if common['type'] in (20, 21, 27, 34, 35, 56, 65) or (common['type'] == 74 and common['dest'] == 0)
                      else common['dest'])
     key = f"{common['type']}:{progress_dest}"
     if common['type'] == 100:
@@ -634,6 +673,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
         if common['type'] == 23:
             from .first_pass import complete_first_pass_battle
             complete_first_pass_battle(user, battle)
+        if common['type'] == 69 and win:
+            from .reforge import complete_reforge_battle
+            complete_reforge_battle(user, battle, seconds)
         if common['type'] == 60:
             from .destroy_box import complete_destroy_box_battle
             complete_destroy_box_battle(user, battle)
@@ -691,7 +733,7 @@ def settle_battle(user: dict, battle: dict, battle_id: int) -> dict:
             complete_node(user, common['index'])
     resident_rewards = battle.get('resident_rewards', [])
     drop_runs = []
-    if win and common['type'] not in (18, 58, 89) and (common['type'] != 68 or progress['clear_times'] == 1):
+    if win and common['type'] not in (18, 56, 58, 89) and (common['type'] != 68 or progress['clear_times'] == 1):
         drop_id = battle['config'].get('drop_lib_id', 0)
         drop_times = times
         if common['type'] == 601 and progress_dest in progress_catalog()['standalone_subplots']:

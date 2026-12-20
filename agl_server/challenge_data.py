@@ -436,6 +436,42 @@ def check_core_team(user: dict, common: dict, *, victory: bool) -> None:
         state.setdefault(str(cycle), {})[str(boss)] = heroes
 
 
+def _valid_core_affixes(stage: dict, values: list) -> bool:
+    """挑战关卡每组可不选或选一个等级, 非挑战关卡不接受自选词缀."""
+    if stage.get('stage_type') != 1 or not isinstance(values, list):
+        return False
+    groups = stage.get('affix_pool') or []
+    if len(values) > len(groups) or any(type(i) is not int or not 0 < i <= 0xffffffff for i in values):
+        return False
+    used = set()
+    for value in values:
+        group = next((i for i, ids in enumerate(groups) if value in ids), None)
+        if group is None or group in used:
+            return False
+        used.add(group)
+    return True
+
+
+def save_core_affixes(user: dict, request: dict) -> dict:
+    """仅按当期挑战关卡的可选词缀池保存选择, 空列表清空之前的选择."""
+    info = request.get('affix_info')
+    if not isinstance(info, dict):
+        raise ValueError('迭代校验词缀信息无效')
+    config_id = info.get('id')
+    if type(config_id) is not int or not 0 < config_id <= 0xffffffff:
+        raise ValueError('迭代校验配置编号无效')
+    rows, _, _, _ = core_cycle_info()
+    stage = next((row for row in rows if row['id'] == config_id), None)
+    if not stage:
+        raise ValueError('迭代校验配置不属于本期')
+    values = info.get('affix_list', [])
+    state = user.get('core_verification_affixes', {})
+    if not isinstance(state, dict) or not _valid_core_affixes(stage, values):
+        raise ValueError('迭代校验词缀选择无效')
+    user['core_verification_affixes'] = {**state, str(config_id): list(values)}
+    return {'result': 0}
+
+
 def reset_core_challenge(user: dict, kind: int) -> None:
     """只重置本期关卡或角色，并废止对应战报，避免旧战果恢复占用。"""
     if kind not in (0, 1):
@@ -500,11 +536,19 @@ def claim_core_rewards(user: dict, reward_ids: list[int], rows: list, cycle: int
 
 
 def core_data(user: dict, period: tuple[list, int, int, int] | None = None) -> dict:
-    """按当前周期下发通关记录、首领占用、刷新时间和已领奖励。"""
+    """按周期下发通关记录, 首领占用, 有效挑战词缀, 刷新时间和已领奖励."""
     rows, cycle, next_cycle, end = core_cycle_info() if period is None else period
     state = user.get('core_verification_claimed', {})
     locks = user.get('core_verification_locks', {}).get(str(cycle), {})
+    selections = user.get('core_verification_affixes')
+    affixes = []
+    if isinstance(selections, dict):
+        for row in rows:
+            values = selections.get(str(row['id']))
+            if _valid_core_affixes(row, values):
+                affixes.append({'id': row['id'], 'affix_list': list(values)})
     return {'now_cycle': cycle, 'next_cycle': next_cycle,
+            'affix_list': affixes,
             'refresh_timestamp': end, 'max_score_info': {},
             'lock_list': [{'boss_type': boss, 'hero_list': locks[str(boss)]}
                           for boss in (1, 2) if locks.get(str(boss))],

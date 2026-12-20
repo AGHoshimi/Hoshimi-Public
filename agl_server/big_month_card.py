@@ -9,7 +9,7 @@ from .battle_rewards import grant_rewards, spend_items
 from .currency_data import build_currency_balances
 from .gameplay_protocol import read_client_data
 
-BIG_MONTH_CARD_COMMANDS = {34110, 34114, 34116, 34118}
+BIG_MONTH_CARD_COMMANDS = {34110, 34114, 34116}
 
 
 @lru_cache(maxsize=1)

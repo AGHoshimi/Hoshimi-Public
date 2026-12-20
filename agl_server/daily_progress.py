@@ -9,7 +9,7 @@ from .currency_data import build_currency_balances
 from .server_clock import business_day, refresh_hour
 from .task_progress import update_task_progress
 
-DAILY_COMMANDS = {15012, 15016, 15020, 12046, 59002, 59004, 59012, 59014}
+DAILY_COMMANDS = {15012, 15016, 15020, 12046, 59002, 59004, 59006, 59012, 59014}
 NEWBIE_TAG_COMMANDS = {
     59016: ('first_monthly_card_reward', 'is_new_tag_role_reward'),
     59018: ('first_monthly_card_reward', 'is_new_tag_sign_reward'),
@@ -65,25 +65,127 @@ def clear_newbie_tag(user: dict, command: int) -> bool:
     return True
 
 
-def newbie_data(user: dict) -> dict:
-    """恢复签到、等级、任务和待确认提示，提示状态独立于领取资格。"""
-    state = user.get('newbie', {})
+@lru_cache(maxsize=1)
+def _recharge_rules() -> dict:
+    """按客户端显示顺序读取首充两档, 月卡两档和通行证奖励, 跳转参数不参与发奖."""
+    return read_client_data('''(function()
+        local g=require('GameSetting')
+        local daily={}
+        for day,row in ipairs(g.newbie_first_charge_reward_18.value[3]) do
+            assert(day==row[1])
+            daily[day]={select(2,unpack(row))}
+        end
+        local bp=g.first_battle_pass_reward.value
+        local monthly=g.newbie_first_monthly_card_cumulative.value
+        return {first={g.newbie_first_charge_reward_6.value[3]},daily=daily,
+            role={g.newbie_first_monthly_card_reward.value[1]},days=monthly[1],
+            cumulative={monthly[2]},pass={bp[1],bp[2]}}
+    end)()''')
+
+
+def _recharge_record(state: dict, group: str) -> dict | None:
+    """只接受明确记录的完整资格组, 登录展示值和新提示均不能生成领取资格."""
+    saved = state.get('recharge')
+    row = saved.get(group) if isinstance(saved, dict) else None
+    if not isinstance(row, dict):
+        return None
+    if group == 'first_recharge_reward':
+        status, days, last = (row.get(key) for key in
+                              ('first_gear_recharge_reward', 'now_sign_times', 'last_sign_timestamp'))
+        active = row.get('second_gear_recharge_flag')
+        if (type(status) is int and status in (0, 1, 2) and type(active) is bool
+                and type(days) is int and 0 <= days <= len(_recharge_rules()['daily'])
+                and type(last) is int and 0 <= last <= 0xffffffff
+                and bool(days) == bool(last) and (active or not days)):
+            return row
+    elif group == 'first_monthly_card_reward':
+        days = row.get('sign_times')
+        if (all(type(row.get(key)) is bool for key in ('flag', 'role_reward_flag', 'sign_reward_flag'))
+                and type(days) is int and 0 <= days <= 0xffffffff
+                and (row['flag'] or not (days or row['role_reward_flag'] or row['sign_reward_flag']))
+                and (not row['sign_reward_flag'] or days >= _recharge_rules()['days'])):
+            return row
+    elif group == 'first_battlepass_reward':
+        status = row.get(group)
+        if type(status) is int and status in (0, 1, 2):
+            return row
+    return None
+
+
+def _recharge_data(state: dict) -> dict:
+    """恢复有效资格及提示, 无资格时不显示可签到的第二档, 不把展示缺省值写回存档."""
     tags = state.get('new_tags', {})
     recharge = {
         'first_recharge_reward': {
-            'first_gear_recharge_reward': 2, 'second_gear_recharge_flag': True,
+            'first_gear_recharge_reward': 2, 'second_gear_recharge_flag': False,
             'now_sign_times': 0, 'last_sign_timestamp': 0},
         'first_monthly_card_reward': {
             'flag': True, 'role_reward_flag': True, 'sign_times': 30, 'sign_reward_flag': True},
         'first_battlepass_reward': {'first_battlepass_reward': 2},
     }
+    for group, fields in recharge.items():
+        row = _recharge_record(state, group)
+        if row is not None:
+            for key in fields:
+                fields[key] = row[key]
     for group, field in NEWBIE_TAG_COMMANDS.values():
         recharge[group][field] = isinstance(tags, dict) and tags.get(field) is True
+    return recharge
+
+
+def record_newbie_monthly_sign(user: dict) -> dict | None:
+    """月卡每日领取成功后才累计已激活的首购进度, 达标后停止计数."""
+    state = user.get('newbie')
+    if not isinstance(state, dict):
+        return None
+    row = _recharge_record(state, 'first_monthly_card_reward')
+    if not row or not row['flag'] or row['sign_times'] >= _recharge_rules()['days']:
+        return None
+    row['sign_times'] += 1
+    return {'newbie_recharge_reward': _recharge_data(state)}
+
+
+def _claim_recharge(state: dict, request: dict, now: int) -> list:
+    """按 59006 两个必填字段选择奖励, 首充第二档按业务日限领一次."""
+    kind, tier = request['type'], request['reward_type']
+    rules = _recharge_rules()
+    if kind == 1:
+        row = _recharge_record(state, 'first_recharge_reward')
+        if row and tier == 0 and row['first_gear_recharge_reward'] == 1:
+            row['first_gear_recharge_reward'] = 2
+            return rules['first']
+        if (row and tier == 1 and row['second_gear_recharge_flag']
+                and row['now_sign_times'] < len(rules['daily'])
+                and server_day(row['last_sign_timestamp']) < server_day(now)):
+            rewards = rules['daily'][row['now_sign_times']]
+            row['now_sign_times'] += 1
+            row['last_sign_timestamp'] = now
+            return rewards
+    elif kind == 2:
+        row = _recharge_record(state, 'first_monthly_card_reward')
+        if row and row['flag']:
+            if tier == 0 and not row['role_reward_flag']:
+                row['role_reward_flag'] = True
+                return rules['role']
+            if tier == 1 and not row['sign_reward_flag'] and row['sign_times'] >= rules['days']:
+                row['sign_reward_flag'] = True
+                return rules['cumulative']
+    elif kind == 3 and tier == 0:
+        row = _recharge_record(state, 'first_battlepass_reward')
+        if row and row['first_battlepass_reward'] == 1:
+            row['first_battlepass_reward'] = 2
+            return rules['pass']
+    raise ValueError('新手充值奖励未达成或已领取')
+
+
+def newbie_data(user: dict) -> dict:
+    """恢复签到、等级、任务和充值领奖状态, 提示状态独立于领取资格."""
+    state = user.get('newbie', {})
     return {'completed_time': state.get('completed_time', 0), 'max_phase': state.get('max_phase', 1),
         'version_id': 3, 'trigger_time': state.get('trigger_time', user.get('created_at', int(time.time()))),
         'newbie_sign': state.get('sign', {'now_sign_times': 0, 'last_sign_timestamp': 0}),
         'newbie_level_reward': {'received_level_list': state.get('levels', [])},
-        'newbie_recharge_reward': recharge,
+        'newbie_recharge_reward': _recharge_data(state),
         'got_pt_id_list': state.get('pt_rewards', [])}
 
 
@@ -97,11 +199,18 @@ def daily_pushes(user: dict) -> list[tuple]:
 
 
 def daily_request(user: dict, command: int, request: dict) -> dict:
-    """保存扣款、兑换及领取状态，重复领取返回失败。"""
+    """在账号副本保存扣款、兑换及新手领取状态, 拒绝重复领奖."""
     now = int(time.time())
     cfg = daily_catalog()
     state = daily_state(user, now)
     rewards = []
+    if command == 59006:
+        from .item_catalog import give_items
+        saved = user.get('newbie')
+        if not isinstance(saved, dict):
+            raise ValueError('缺少新手充值资格')
+        pairs = _claim_recharge(saved, request, now)
+        return {'result': 0, 'reward_list': give_items(user, [{'id': i, 'num': n} for i, n in pairs])}
     if command in (15012, 15016):
         coin = command == 15012
         if (coin and request['id'] != 2) or (not coin and request['num'] != 1):

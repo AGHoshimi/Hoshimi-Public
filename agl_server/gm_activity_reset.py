@@ -18,9 +18,10 @@ def _remove_progress(user: dict, kind: int, stages) -> None:
 
 
 def _reset_core(user: dict) -> None:
-    """清空各期关卡和角色占用，让重置前的战斗失效。"""
+    """清空各期关卡, 词缀和角色占用, 让重置前的战斗失效."""
     _remove_progress(user, 67, _core_stage_ids())
     user.pop('core_verification_locks', None)
+    user.pop('core_verification_affixes', None)
     battle = user.get('battle_session')
     if battle and battle['common']['type'] == 67:
         battle['period_expired'] = True

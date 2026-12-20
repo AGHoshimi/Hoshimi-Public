@@ -1,0 +1,237 @@
+"""危机预演的章节进度, 局内编队与技能资金账本."""
+
+from functools import lru_cache
+import time
+
+from .activity_data import build_available_activities
+from .gameplay_protocol import read_client_data
+
+
+@lru_cache(maxsize=1)
+def _catalog() -> dict:
+    """读取主活动, 章节前置, 队伍费用和技能槽位."""
+    cfg = read_client_data("""(function()
+    local chapters=require('ActivityReforgeChapterCfg')
+    local levels=require('ActivityReforgeLevelCfg')
+    local teams=require('ActivityReforgeTeamCfg')
+    local skills=require('ActivityReforgeSkillCfg')
+    local settings=require('ActivityReforgeGameSettingCfg')
+    local result={parent=settings[settings.all[1]].activity_id,chapters={},levels={},teams={},skills={}}
+    for _,id in ipairs(chapters.all) do
+        local c=chapters[id]
+        table.insert(result.chapters,{id=id,front=c.front_chapter_activity_id,levels=c.level_list,
+            reward=c.reward_money,skills=c.get_skill_list})
+    end
+    for _,id in ipairs(levels.all) do
+        local l=levels[id]
+        table.insert(result.levels,{id=id,teams=l.team_list,waves=l.wave_list,reward=l.reward_money,
+            free=#l.free_skill_list>0 and l.free_skill_list or nil,ban=#l.ban_skill_list>0 and l.ban_skill_list or nil})
+    end
+    for _,id in ipairs(teams.all) do table.insert(result.teams,{id=id,cost=teams[id].cost}) end
+    for _,id in ipairs(skills.all) do
+        local s=skills[id]
+        table.insert(result.skills,{id=id,slot=s.slot,cost=s.cost,count=s.count,locked=s.is_lock})
+    end
+    return result
+end)()""")
+    for key in ('chapters', 'levels', 'teams', 'skills'):
+        cfg[key] = {row['id']: row for row in cfg[key]}
+    return cfg
+
+
+def _progress(user: dict, activities: list) -> tuple:
+    """根据已通过关卡重算一次性资金和章节解锁, 不把活动资金计入普通金币."""
+    now = int(time.time())
+    active = {r['activity_id']: r['template'] for r in activities if r['template'] in (289, 290)
+              and r['state'] == 1 and r.get('start_time', 0) <= now < r.get('stop_time', now + 1)}
+    if 289 not in active.values() or active.get(_catalog()['parent']) != 289:
+        return {}, {}
+    cfg = _catalog()
+    state = user.get('reforge', {})
+    done = {r['stage_id']: r for r in state.get('finished', []) if r.get('times', 0) > 0}
+    gold = state.get('initial_gold', 0)
+    unlocked, complete, chapters = [], {0}, {}
+    for key, chapter in cfg['chapters'].items():
+        ready = chapter['front'] in complete
+        finished = [done[k] for k in chapter['levels'] if ready and k in done]
+        gold += sum(cfg['levels'][r['stage_id']]['reward'] for r in finished)
+        if len(finished) == len(chapter['levels']):
+            gold += chapter['reward']
+            unlocked.extend(chapter['skills'])
+            complete.add(key)
+        if active.get(key) == 290:
+            chapters[key] = dict(chapter_id=key, finish_stage_list=finished, is_reward=int(key in complete),
+                                 is_unlock=int(ready), is_being_challenged=0)
+    return dict(activity_id=cfg['parent'], gold=gold, skill=unlocked), chapters
+
+
+def reforge_pushes(user: dict, activities: list) -> list:
+    """登录按主活动, 章节的顺序恢复等级, 队伍, 资金和技能."""
+    page, chapters = _progress(user, activities)
+    if not page:
+        return []
+    current = user.get('reforge', {}).get('current', {})
+    key = current.get('chapter_id')
+    if key in chapters and chapters[key]['is_unlock']:
+        info = current['save_stage_info']
+        if info['stage_id'] in _catalog()['chapters'][key]['levels']:
+            chapters[key].update(is_being_challenged=1, save_stage_info=info)
+    return [(84001, page), *((84003, row) for row in chapters.values())]
+
+
+def _team(command: int, req: dict, info: dict) -> None:
+    """单支队伍至多出战一次, 调队时撤下原波次, 重置退还已支付升级费."""
+    key = req['team_id']
+    team = next((t for t in info['team_list'] if t['team_id'] == key), None)
+    waves = info['wave_list']
+    if not team or any(w['is_pass'] for w in waves):
+        raise ValueError('队伍不存在或已进入战斗阶段')
+    if command == 84006:
+        target = next((w for w in waves if w['wave_id'] == req['wave_id']), None)
+        if not target or target['team'] == key:
+            raise ValueError('波次无效或已编入该队伍')
+        for wave in waves:
+            if wave['team'] == key:
+                wave['team'] = 0
+        target['team'] = key
+        return
+    costs = _catalog()['teams'][key]['cost']
+    level = team['level']
+    if command == 84008 and 1 <= level <= len(costs) and info['gold'] >= costs[level-1]:
+        info['gold'] -= costs[level-1]
+        team['level'] += 1
+    elif command == 84010 and 1 < level <= len(costs)+1:
+        info['gold'] += sum(costs[:level-1])
+        team['level'] = 1
+    else:
+        raise ValueError('队伍等级或局内资金不足')
+
+
+def _skill(command: int, key: int, info: dict, level: dict, unlocked: list) -> None:
+    """区分免费和已购技能, 主动技能按槽替换, 仅允许出售未消耗的已购技能."""
+    skill = _catalog()['skills'].get(key)
+    if not skill or key in level.get('ban', ()) or skill['locked'] and key not in unlocked:
+        raise ValueError('技能未开放')
+    free = key in level.get('free', ())
+    owned = next((r for r in info['skill_list'] if r['skill_id'] == key), None)
+    if command == 84012:
+        if free or owned or info['gold'] < skill['cost']:
+            raise ValueError('无法购买该技能')
+        info['gold'] -= skill['cost']
+        info['skill_list'].append(dict(skill_id=key, use_times=0))
+        return
+    if not free and (not owned or skill['count'] >= 0 and owned['use_times'] >= skill['count']):
+        raise ValueError('没有可用技能')
+    active = info['select_active_skill_list']
+    passive = info['select_passive_skill_list']
+    slot = skill['slot']
+    selected = key in passive or any(s['id'] == key for s in active)
+    if command == 84014 and not selected:
+        if slot:
+            active[:] = [s for s in active if s['slot'] != slot]
+            active.append(dict(id=key, slot=slot))
+        else:
+            passive.append(key)
+        return
+    if command == 84018 and owned and not free and not owned['use_times']:
+        info['skill_list'].remove(owned)
+        info['gold'] += skill['cost']
+    elif command != 84016 or not selected:
+        raise ValueError('无法出售或切换技能')
+    if selected:
+        if slot:
+            active[:] = [s for s in active if s['id'] != key]
+        else:
+            passive.remove(key)
+
+
+def reforge_request(user: dict, command: int, req: dict) -> tuple:
+    """先校验开放期和当前局归属, 成功变更在回调前推送整页, 资金只在本局使用."""
+    page, chapters = _progress(user, build_available_activities())
+    chapter, stage = req['chapter_id'], req['stage_id']
+    if not chapters.get(chapter, {}).get('is_unlock') or stage not in _catalog()['chapters'][chapter]['levels']:
+        raise ValueError('危机预演章节或关卡未开放')
+    state = user.setdefault('reforge', {})
+    current = state.get('current', {})
+    info = current.get('save_stage_info', {})
+    level = _catalog()['levels'][stage]
+    if command == 84004:
+        info = dict(stage_id=stage, gold=page['gold'], skill_list=[],
+                    wave_list=[dict(wave_id=k, team=0, is_pass=0) for k in level['waves']],
+                    team_list=[dict(team_id=k, level=1) for k in level['teams']],
+                    select_active_skill_list=[], select_passive_skill_list=[])
+        state['current'] = dict(chapter_id=chapter, save_stage_info=info)
+        return {'result': 0}, [], []
+    if chapter != current.get('chapter_id') or stage != info.get('stage_id'):
+        raise ValueError('当前关卡不匹配')
+    if command == 84020:
+        del state['current']
+        return {'result': 0}, [], []
+    if command == 84022:
+        if any(not row['is_pass'] for row in info['wave_list']):
+            raise ValueError('危机预演仍有波次未完成')
+        finished = state.setdefault('finished', [])
+        previous = next((row for row in finished if row['stage_id'] == stage), None)
+        result = dict(stage_id=stage, times=(previous or {}).get('times', 0) + 1,
+                      min_lose_point=min((row.get('wave_battle_end_info') or {}).get('lose_point', 0)
+                                         for row in info['wave_list']),
+                      min_use_gold=sum((row.get('wave_battle_end_info') or {}).get('use_gold', 0)
+                                       for row in info['wave_list']),
+                      min_use_seconds=sum((row.get('wave_battle_end_info') or {}).get('use_seconds', 0)
+                                          for row in info['wave_list']))
+        if previous:
+            previous.update(result)
+        else:
+            finished.append(result)
+        del state['current']
+        return {'result': 0, 'stage_info': result}, [], []
+    if command in (84006, 84008, 84010):
+        _team(command, req, info)
+    elif command in (84012, 84014, 84016, 84018):
+        _skill(command, req['skill_id'], info, level, page['skill'])
+    else:
+        raise ValueError('未知危机预演请求')
+    return {'result': 0}, [(84027, current)], []
+
+
+def prepare_reforge_battle(user: dict, common: dict) -> dict:
+    """校验危机预演当前关卡和波次, 返回客户端战斗配置的地图编号."""
+    state = user.get('reforge', {}).get('current', {})
+    info = state.get('save_stage_info', {})
+    if state.get('chapter_id') != common.get('activity_id'):
+        raise ValueError('危机预演章节不匹配')
+    wave = common.get('dest')
+    level = _catalog()['levels'].get(info.get('stage_id'))
+    if not level or wave not in level['waves']:
+        raise ValueError('危机预演波次不匹配')
+    row = next((item for item in info.get('wave_list', []) if item['wave_id'] == wave), None)
+    if not row or not row['team'] or row['is_pass']:
+        raise ValueError('危机预演波次队伍无效')
+    stage = read_client_data(
+        f"(function() local r=require('ActivityReforgeWaveCfg')[{int(wave)}]; "
+        "return r and r.map_id or 0 end)()")
+    if not stage:
+        raise ValueError('危机预演波次地图缺失')
+    return {'stage': stage}
+
+
+def validate_reforge_battle(user: dict, battle: dict) -> None:
+    """重放危机预演战斗前再次校验当前波次仍属于开战快照."""
+    prepared = prepare_reforge_battle(user, battle['common'])
+    if prepared['stage'] != battle['config']['id']:
+        raise ValueError('危机预演战斗地图不匹配')
+
+
+def complete_reforge_battle(user: dict, battle: dict, seconds: int) -> None:
+    """胜利后记录危机预演波次成绩, 由 84022 负责整关首通归档."""
+    info = user.get('reforge', {}).get('current', {}).get('save_stage_info', {})
+    wave = battle['common']['dest']
+    row = next((item for item in info.get('wave_list', []) if item['wave_id'] == wave), None)
+    if not row:
+        raise ValueError('危机预演波次存档缺失')
+    if row['is_pass']:
+        return
+    row['is_pass'] = 1
+    row['wave_battle_end_info'] = {'lose_point': 0, 'use_seconds': seconds, 'use_gold': 0,
+                                   'battle_hero_list': [], 'select_active_skill_list': [],
+                                   'select_passive_skill_list': [], 'token': 0}

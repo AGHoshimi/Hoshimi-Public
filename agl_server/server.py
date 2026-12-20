@@ -61,6 +61,21 @@ from .skin_sign import SKIN_SIGN_COMMANDS, skin_sign_pushes, skin_sign_request
 from .talent_tree import talent_tree_pushes, talent_tree_request
 from .osiris_pool import osiris_pool_command, osiris_pool_pushes
 from .hero_gift import hero_gift_pushes, hero_gift_request
+from .tower_game import tower_game_pushes, tower_game_request
+from .attribute_arena import attribute_arena_pushes, attribute_arena_request
+from .world_boss import world_boss_pushes, world_boss_query, world_boss_request
+from .stronghold import stronghold_pushes, stronghold_request
+from .area_battle import area_battle_pushes, area_battle_request
+from .india_nian import india_nian_pushes, india_nian_query
+from .push_snowball import push_snowball_pushes, push_snowball_request
+from .blood_card import blood_card_pushes, blood_card_request
+from .blood_card_duel import BloodCardDuel, blood_duel_request
+from .sail_game import sail_pushes, sail_request
+from .core_challenge import core_challenge_pushes, core_challenge_request
+from .legacy_matrix import legacy_matrix_pushes, legacy_matrix_request
+from .new_warchess import new_chess_pushes, new_chess_request
+from .reforge import reforge_pushes, reforge_request
+from .solo_heart_demon import solo_heart_pushes, solo_heart_request
 from .skin_exchange import skin_exchange_pushes, skin_exchange_request
 from .summer_missions import summer_mission_pushes, summer_mission_request
 from .survive_solo import survive_solo_pushes, survive_solo_request
@@ -107,10 +122,14 @@ from .kagutsuchi import kagutsuchi_pushes, kagutsuchi_request
 from .kali import kali_pushes, kali_request
 from .sp_hero_challenge import sp_challenge_pushes, sp_challenge_request
 from .capture_game import capture_pushes, capture_request, record_capture
-from .spring_stamp import confirm_spring_stamp, spring_stamp_pushes
+from .spring_stamp import STAMP_ACTIVITY, confirm_spring_stamp, spring_stamp_pushes, stamp_task_open
+from .spring_shop import spring_shop_pushes, spring_shop_request, spring_shop_spend
 from .login_bonus import login_bonus_pushes, login_bonus_request
 from .affix_select import advance_monster_pushes, advance_monster_request, affix_select_command, affix_select_pushes
 from .first_pass import first_pass_pushes, first_pass_request
+from .idol_competition import idol_competition_pushes, idol_competition_request
+from .preview_task import preview_task_progress_pushes, preview_task_pushes, preview_task_request
+from .recharge_total import total_recharge_push, total_recharge_request
 from .destroy_box import destroy_box_pushes, destroy_box_request
 from .invite_plot import invite_plot_pushes, invite_plot_request
 from .red_envelope import red_envelope_pushes, red_envelope_request
@@ -158,7 +177,8 @@ from .battle_rewards import inventory_currencies, inventory_pushes, equipment_da
 from .native_protocol import battle_report
 from .equip_exploration import exploration_request
 from .battle_progress import story_progress
-from .daily_progress import DAILY_COMMANDS, NEWBIE_TAG_COMMANDS, clear_newbie_tag, daily_request, daily_pushes
+from .daily_progress import (DAILY_COMMANDS, NEWBIE_TAG_COMMANDS, clear_newbie_tag, daily_request,
+                             daily_pushes, record_newbie_monthly_sign)
 from .inventory_usage import use_items
 from .item_exchange import exchange_items, read_expired_currency
 from .chapter_rewards import chapter_reward_data, claim_chapter_reward, read_chapter_archive
@@ -177,6 +197,9 @@ from .neural_matrix import NEURAL_COMMANDS, neural_data, neural_request
 from typing import Optional, Set, Dict, Any
 
 ACTIVITY_COMMAND_HANDLERS = {
+    34012: total_recharge_request,
+    34118: total_recharge_request,
+    60056: spring_shop_request,
     27030: moon_party_share,
     27600: recall_request,
     64088: recall_request,
@@ -200,6 +223,8 @@ ACTIVITY_COMMAND_HANDLERS = {
     11044: slayer_request,
     11052: talent_tree_request,
     11058: first_pass_request,
+    65102: idol_competition_request,
+    65104: idol_competition_request,
     11062: parkour_request,
     11092: hero_letter_request,
     12116: hero_letter_request,
@@ -218,6 +243,9 @@ ACTIVITY_COMMAND_HANDLERS = {
     60064: summer_mission_request,
     60066: skin_exchange_request,
     61002: hero_gift_request,
+    61076: tower_game_request,
+    72302: attribute_arena_request,
+    75002: solo_heart_request,
     61006: moon_bo_request,
     61042: activity_race_request,
     72122: destroy_box_request,
@@ -236,6 +264,8 @@ ACTIVITY_COMMAND_HANDLERS = {
     64074: valentine_request,
     64102: seal_request,
     64112: seal_request,
+    65412: stronghold_request,
+    65420: stronghold_request,
     65422: snowball_request,
     65424: snowball_request,
     65502: summer_preheat_request,
@@ -253,6 +283,7 @@ ACTIVITY_COMMAND_HANDLERS = {
     76404: spring_blessing_request,
     76412: spring_blessing_request,
     76414: spring_blessing_request,
+    78002: push_snowball_request,
     78052: combine_game_request,
     79302: advance_monster_request,
     79002: marble_request,
@@ -268,8 +299,14 @@ ACTIVITY_COMMAND_HANDLERS = {
     79512: stage_minigame_request,
     83003: sp_challenge_request,
     83005: sp_challenge_request,
+    83007: sp_challenge_request,
+    83009: sp_challenge_request,
+    83011: sp_challenge_request,
+    83013: sp_challenge_request,
+    83018: sp_challenge_request,
     83022: sp_challenge_request,
     83024: sp_challenge_request,
+    83040: sp_challenge_request,
     83028: hero_enhance_request,
     83030: hero_enhance_request,
     83102: new_server_request,
@@ -283,6 +320,7 @@ ACTIVITY_COMMAND_HANDLERS = {
     84212: kali_request,
     84222: kali_request,
     83206: capture_request,
+    **dict.fromkeys((83222, 83224, 83228), area_battle_request),
     84322: pachinko_request,
     86014: water_pipe_request,
     86016: water_pipe_request,
@@ -295,6 +333,14 @@ ACTIVITY_COMMAND_HANDLERS = {
 }
 
 ORDERED_ACTIVITY_COMMAND_HANDLERS = {
+    **dict.fromkeys((80030, 80100, 80110, 80112, 80116), new_chess_request),
+    **dict.fromkeys((84004, 84006, 84008, 84010, 84012, 84014, 84016, 84018, 84020, 84022), reforge_request),
+    **dict.fromkeys((48014, 48016, 48018, 48022), legacy_matrix_request),
+    **dict.fromkeys((89014, 89016, 89018, 89022, 89026, 89028, 89030, 89034,
+                     89036, 89038, 89432, 89434, 89436, 89438), core_challenge_request),
+    **dict.fromkeys((68080, 68082, 68084), blood_card_request),
+    **dict.fromkeys((68102, 68104, 68106, 68108, 68110, 68112), sail_request),
+    61202: world_boss_request,
     79402: red_envelope_request,
     **dict.fromkeys((11084, 11086, 11088), push_box_request),
     **dict.fromkeys((65302, 65304, 65306, 65308), jigsaw_request),
@@ -515,6 +561,7 @@ class ClientSession:
         self.delayed_tasks: Set[asyncio.Task] = set()
         self.closed: bool = False
         self.battle: dict | None = None
+        self.blood_duel: BloodCardDuel | None = None
 
     def add_delayed_task(self, task: asyncio.Task):
         if self.closed:
@@ -714,7 +761,7 @@ def handle_native_battle(packet: bytes, context: dict) -> list[bytes]:
     return []
 
 def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=None, session: Optional[ClientSession] = None) -> bytes | None:
-    """处理 ET 与玩法请求，编队、活动进度和领奖响应编码成功后再保存副本。"""
+    """处理 ET 与玩法请求, 在业务副本上编码奖励、任务增量和库存后再保存."""
     if opcode == 100:  # Op_ping -> Op_pong
         c_time = decode_ping(body)
         s_time = int(time.time() * 1000)
@@ -763,6 +810,7 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 return pack_ystcp(10039, encode_message(10039, {'result': 1}), index=c_idx, server_index=c_idx)
             if session:
                 _release_cooperation(session)
+                session.blood_duel = None
                 session.user_id = user["uid"]
                 session.account = user["account"]
                 session.token = user["token"]
@@ -790,6 +838,7 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
             update_task_progress(user, 1)
             if session:
                 _release_cooperation(session)
+                session.blood_duel = None
                 session.user_id = user["uid"]
                 session.account = user["account"]
                 session.token = user["token"]
@@ -829,6 +878,7 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 (16015, encode_message(16015, draw_init(user)), 0, 0.0),
                 *[(c, encode_message(c, v), 0, 0.0) for c, v in bonus_pushes(user)],
                 (11001, bridge.encode_sc_11001(activities), 0, 0.0),
+                (34007, encode_message(34007, total_recharge_push(user)), 0, 0.0),
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in trial_pushes(user, activities)],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
@@ -867,6 +917,22 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                   for cmd_id, data in osiris_pool_pushes(user, activities)],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in hero_gift_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in tower_game_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in attribute_arena_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in world_boss_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in stronghold_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in area_battle_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in india_nian_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in push_snowball_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in blood_card_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in sail_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in core_challenge_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in legacy_matrix_pushes(user)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in new_chess_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in reforge_pushes(user, activities)],
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in solo_heart_pushes(user, activities)],
+                *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
+                  for cmd_id, data in preview_task_pushes(user, activities)],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in skin_exchange_pushes(user, activities)],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
@@ -935,6 +1001,8 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                   for cmd_id, data in capture_pushes(user, activities)],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in spring_stamp_pushes(activities)],
+                *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
+                  for cmd_id, data in spring_shop_pushes(user, activities)],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in login_bonus_pushes(user, activities)],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
@@ -1192,11 +1260,11 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 values = big_month_card_request(user, cmd, decode_message(cmd, pb_payload))
                 resp_pb = encode_message(resp_cmd, values)
                 resp_extra = ([(c, encode_message(c, v), 0, 0.0) for c, v in inventory_pushes(user)]
-                              if cmd in (34110, 34114, 34118) else [])
+                              if cmd in (34110, 34114) else [])
                 if cmd == 34114 and values.get('result') == 0:
                     # 购买回调会立即刷新页面，34101 必须先于 34115 更新 buy_timestamp。
                     resp_before = [(34101, encode_message(34101, big_month_card_data(user)))]
-                if cmd in (34110, 34118):
+                if cmd == 34110:
                     # 每日回调会清空奖池记录；回调后恢复状态，同时保留累计奖励动画。
                     resp_extra.append((34101, encode_message(34101, big_month_card_data(user)), 0, 0.0))
                 get_user_manager().save_user(user)
@@ -1214,11 +1282,15 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     raise ValueError('未登录')
                 user = deepcopy(session.user_data)
                 values = monthly_card_request(user)
+                recharge = record_newbie_monthly_sign(user)
+                resp_pb = encode_message(resp_cmd, values)
+                pushes = inventory_pushes(user)
+                if recharge is not None:
+                    pushes.append((59009, recharge))
+                resp_extra = [(c, encode_message(c, v), 0, 0.0) for c, v in pushes]
                 get_user_manager().save_user(user)
                 session.user_data = user
-                resp_pb = encode_message(resp_cmd, values)
-                resp_extra = [(c, encode_message(c, v), 0, 0.0) for c, v in inventory_pushes(user)]
-            except ValueError as error:
+            except (ValueError, OSError) as error:
                 print(f'[月卡拒绝] 指令={cmd} {error}')
                 resp_extra = None
                 resp_pb = encode_message(resp_cmd, {'result': 1})
@@ -1511,6 +1583,7 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                         (46011, servant_data(user)), (32009, profile_snapshot(user))]
                 # 购买会推进每日商店任务，任务面板必须收到最新进度。
                 pushes.append((28001, task_data(user)))
+                pushes.extend(spring_shop_spend(user, values['cost_items']))
                 purchase_pushes = [(c, encode_message(c, v), 0, 0.0) for c, v in pushes]
                 get_user_manager().save_user(user)
                 session.user_data = user
@@ -1579,6 +1652,8 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     raise ValueError('未登录')
                 request = decode_message(cmd, pb_payload)
                 user = deepcopy(session.user_data)
+                if cmd == 59006 and not all(message_has_field(cmd, pb_payload, field) for field in ('type', 'reward_type')):
+                    raise ValueError('新手充值奖励缺少档位')
                 values = use_items(user, request) if cmd == 17012 else daily_request(user, cmd, request)
                 resp_pb = encode_message(resp_cmd, values)
                 pushes = inventory_pushes(user) + daily_pushes(user) + [
@@ -1599,7 +1674,26 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     # 重连后若漏收 12045，客户端可能仍显示可领取；失败时补发状态纠正界面。
                     resp_extra = [(c, encode_message(c, v), 0, 0.0)
                                   for c, v in daily_pushes(session.user_data)]
-        elif cmd in (28010, 28014, 28016, 76154):
+        elif cmd == 28024:
+            from copy import deepcopy
+            resp_cmd = 28025
+            try:
+                if not session or not session.user_data:
+                    raise ValueError('未登录')
+                request = decode_message(cmd, pb_payload)
+                user = deepcopy(session.user_data)
+                activities = build_available_activities()
+                values = preview_task_request(user, request, activities)
+                resp_pb = encode_message(resp_cmd, values)
+                pushes = inventory_pushes(user) + preview_task_progress_pushes(session.user_data, user, activities)
+                resp_extra = [(c, encode_message(c, v), 0, 0.0) for c, v in pushes]
+                get_user_manager().save_user(user)
+                session.user_data = user
+            except (ValueError, OSError) as error:
+                print(f'[预览任务拒绝] {error}')
+                resp_extra = None
+                resp_pb = encode_message(resp_cmd, {'result': 1})
+        elif cmd in (28010, 28014, 28016, 76154, 84300):
             from copy import deepcopy
             resp_cmd = cmd + 1
             try:
@@ -1607,7 +1701,12 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     raise ValueError('未登录')
                 request = decode_message(cmd, pb_payload)
                 user = deepcopy(session.user_data)
-                if cmd == 76154:
+                if cmd == 84300:
+                    task = request['assignment_id']
+                    if request['activity_id'] != STAMP_ACTIVITY or not stamp_task_open(task):
+                        raise ValueError('春节盖章任务不属于开放章节')
+                    values = claim_tasks(user, [task])
+                elif cmd == 76154:
                     values = claim_activity_pt_scroll_tasks(user, request)
                 elif cmd == 28016:
                     values = claim_task_points(user, request)
@@ -1616,11 +1715,13 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                                          request.get('type', 0) if cmd == 28014 else 0)
                 resp_pb = encode_message(resp_cmd, values)
                 pushes = inventory_pushes(user) + [(28001, task_data(user)), (28019, task_points(user))]
-                if cmd != 76154 and 'backhome' in user:
+                if cmd not in (76154, 84300) and 'backhome' in user:
                     state = user['backhome']['idol']
                     pushes.append((58191, {'get_id_list': state['get_id_list'], 'point': state['point']}))
                 if cmd in (28010, 28014):
                     pushes.extend(new_server_points(user, values['reward_list']))
+                if cmd != 28016:
+                    pushes.extend(preview_task_progress_pushes(session.user_data, user, submitted=True))
                 resp_extra = [(c, encode_message(c, v), 0, 0.0) for c, v in pushes]
                 get_user_manager().save_user(user)
                 session.user_data = user
@@ -1679,7 +1780,9 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 user = deepcopy(session.user_data)
                 values = challenge_request(user, cmd, decode_message(cmd, pb_payload))
                 resp_pb = encode_message(resp_cmd, values)
-                if 55000 <= cmd < 55100:
+                if cmd == 75012:
+                    pushes = []
+                elif 55000 <= cmd < 55100:
                     from .abyss import abyss_data
                     from .reserve_data import reserve_data
                     pushes = [(55001, abyss_data(user)), (63005, reserve_data(user))]
@@ -1972,6 +2075,7 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     pushes.extend(kali_pushes(user, activities, daily=True))
                     pushes.extend(sp_challenge_pushes(user, activities, daily=True))
                     pushes.extend(week_daily_pushes(user, activities, daily=True))
+                    pushes.extend(preview_task_pushes(user, activities))
                     resp_extra = [(c, encode_message(c, v), 0, 0.0) for c, v in pushes]
                     get_user_manager().save_user(user)
                     session.user_data = user
@@ -2124,6 +2228,10 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     resp_extra += battle_progress_pushes(user, stage_type)
                 resp_extra += [(c, encode_message(c, v), 0, 0.0) for c, v in
                                [(28001, task_data(user)), (28019, task_points(user))] + achievement_pushes(session.user_data, user)]
+                common = request['common_info']
+                resp_extra.extend((c, encode_message(c, v), 0, 0.0) for c, v in preview_task_progress_pushes(
+                    session.user_data, user, common=common, stage=common['dest'],
+                    clears=values['battle_result']['clear_times'], sweep=True))
                 get_user_manager().save_user(user)
                 session.user_data = user
             except (ValueError, OSError) as error:
@@ -2170,6 +2278,10 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 if battle['common']['type'] == 78:
                     resp_before = [(c, pb) for c, pb, _, _ in resp_extra if 88000 <= c < 88400]
                     resp_extra = [push for push in resp_extra if not 88000 <= push[0] < 88400]
+                if battle['common']['type'] in (88, 90, 91):
+                    pages = (89013, 89021, 89025, 89431)
+                    resp_before = [(c, pb) for c, pb, _, _ in resp_extra if c in pages]
+                    resp_extra = [push for push in resp_extra if push[0] not in pages]
                 if battle['common']['type'] == 93:
                     resp_before = [(c, pb) for c, pb, _, _ in resp_extra if c in (89801, 89811)]
                     resp_extra = [push for push in resp_extra if push[0] not in (89801, 89811)]
@@ -2180,12 +2292,30 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                         resp_before.append((18005, encode_message(18005, {'end_info': user.get('polyhedron_settlement', {})})))
                 resp_extra += [(c, encode_message(c, v), 0, 0.0) for c, v in
                                [(28001, task_data(user)), (28019, task_points(user))] + achievement_pushes(session.user_data, user)]
+                clears = values['battle_result']['clear_times']
+                if clears and session.battle.get('settlement') is None:
+                    common = battle['common']
+                    resp_extra.extend((c, encode_message(c, v), 0, 0.0) for c, v in preview_task_progress_pushes(
+                        session.user_data, user, common=common, stage=battle['config'].get('id', common['dest']),
+                        clears=clears, order=1 if common['type'] == 65 else 0))
                 get_user_manager().save_user(user)
                 session.user_data, session.battle = user, battle
             except (ValueError, OSError) as error:
                 print(f'[战斗拒绝] {error}')
                 resp_before = []
                 resp_extra = None
+                resp_pb = encode_message(resp_cmd, {'result': 1})
+        elif cmd == 11006:
+            resp_cmd = 11007
+            try:
+                if not session or not session.user_data:
+                    raise ValueError('未登录')
+                page = world_boss_query(session.user_data, decode_message(cmd, pb_payload))
+                resp_before = [(61201, encode_message(61201, page))]
+                resp_pb = encode_message(resp_cmd, {'result': 0})
+            except (ValueError, KeyError) as error:
+                print(f'[首领查询拒绝] {error}')
+                resp_before = []
                 resp_pb = encode_message(resp_cmd, {'result': 1})
         elif cmd in (11024, 11026):
             resp_cmd = cmd + 1
@@ -2202,6 +2332,10 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 return None
             resp_cmd, values = pages[0]
             resp_pb = encode_message(resp_cmd, values)
+        elif cmd == 76302:
+            resp_cmd = 76303
+            user = session.user_data if session else None
+            resp_pb = encode_message(resp_cmd, india_nian_query(user or {}, decode_message(cmd, pb_payload)))
         elif cmd == 83204:
             from copy import deepcopy
             try:
@@ -2289,6 +2423,23 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 print(f'[活动请求拒绝] 指令={cmd} {error}')
                 resp_extra = None
                 resp_pb = encode_message(resp_cmd, {'result': 1})
+        elif cmd in (68052, 68054, 68060, 68064, 68068, 68078):
+            resp_cmd = cmd + 1
+            try:
+                if not session or not session.user_data:
+                    raise ValueError('未登录')
+                game, updated, result, pushes = blood_duel_request(
+                    session.user_data, session.blood_duel, cmd, decode_message(cmd, pb_payload))
+                resp_pb = encode_message(resp_cmd, result)
+                resp_extra = [(code, encode_message(code, data), 0, 0.0) for code, data in pushes]
+                if updated is not None:
+                    get_user_manager().save_user(updated)
+                    session.user_data = updated
+                session.blood_duel = game
+            except (ValueError, KeyError, OSError) as error:
+                print(f'[江胡对局拒绝] 指令={cmd} {error}')
+                resp_extra = None
+                resp_pb = encode_message(resp_cmd, {'result': 1, 'order': 0} if cmd == 68052 else {'result': 1})
         elif cmd in ORDERED_ACTIVITY_COMMAND_HANDLERS:
             from copy import deepcopy
             resp_cmd = cmd + 1
@@ -2298,6 +2449,8 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 user = deepcopy(session.user_data)
                 handler = ORDERED_ACTIVITY_COMMAND_HANDLERS[cmd]
                 values, before, after = handler(user, cmd, decode_message(cmd, pb_payload))
+                if cmd == 11088:
+                    after.extend(preview_task_progress_pushes(session.user_data, user, order=2))
                 resp_pb = encode_message(resp_cmd, values)
                 resp_before = [(code, encode_message(code, data)) for code, data in before]
                 resp_extra = [(code, encode_message(code, data), 0, 0.0) for code, data in after]

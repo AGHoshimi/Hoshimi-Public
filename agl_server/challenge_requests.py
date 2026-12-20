@@ -6,12 +6,13 @@ from .battle_progress import progress
 from .battle_rewards import drop_config, roll_drops, grant_rewards
 from .challenge_data import (boss_advance, boss_advance_pool, boss_area, boss_group_ids,
                             boss_option_ids, challenge_catalog,
-                            rogue_score_reward_ids, rogue_selection_catalog)
+                            rogue_score_reward_ids, rogue_selection_catalog,
+                            save_core_affixes)
 from .mythic_advance import mythic_period_state
 
 CHALLENGE_COMMANDS = {44012, 44024, 44026, 44028, 44030, 45004, 45006, 45102, 45104,
                       45106, 45108, 45110, 45112, 45204, 55002, 55004, 55006,
-                      55012, 55020, 88100, 88316}
+                      55012, 55020, 75012, 88100, 88316}
 
 
 def challenge_request(user: dict, command: int, request: dict) -> dict:
@@ -176,6 +177,8 @@ def challenge_request(user: dict, command: int, request: dict) -> dict:
         if template is None or request['id'] not in rogue_score_reward_ids(template['id']):
             raise ValueError('迭代积分奖励档位无效')
         user.setdefault('rogue_team', {})['last_id'] = request['id']
+    elif command == 75012:
+        return save_core_affixes(user, request)
     if rewards:
         grant_rewards(user, rewards)
     return response

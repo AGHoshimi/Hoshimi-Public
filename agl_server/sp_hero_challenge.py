@@ -1,4 +1,4 @@
-"""薇儿丹蒂特别挑战的每日日程、演绎行乐与闲暇时刻."""
+"""薇儿丹蒂特别挑战的每日日程, 故地重游委托, 演绎行乐与闲暇时刻."""
 
 from functools import lru_cache
 import time
@@ -14,7 +14,7 @@ _MAIN, _PUZZLE, _GRILL = 242841, 242871, 242861
 
 @lru_cache(maxsize=1)
 def _rules() -> dict:
-    """从客户端读取两类小游戏的前置、奖励档位和日程积分."""
+    """读取小游戏, 委托费用与时限, 槽位条件及日程积分."""
     data = read_client_data("""(function()
         local settings=require('GameSetting')
         local function value(key) return settings['activity_hero_challenge_'..key].value[1] end
@@ -23,10 +23,31 @@ def _rules() -> dict:
             goal=value('schedule_award_point_limit'),cost=value('color_cost'),
             coins=value('barbecue_coin_limit'),tickets=value('barbecue_ticket_limit'),
             plans={},puzzles={},grills={}}
+        local tasks=require('ActivityHeroChallengeTaskCfg')
+        local conditions=require('ConditionCfg')
+        data.tasks,data.lines={},{}
+        data.refresh=main.refresh_cost
+        data.free=value('task_free_refresh_num')
+        data.limit=value('task_refresh_num')
+        data.choices=value('task_choose_num')
+        data.speed=value('certificate_time')*60
+        for _,id in ipairs(tasks.all) do
+            local row=tasks[id]
+            if row.activity_id==242841 then
+                assert(row.time>0 and #row.cost>0 and #row.reward_list>0)
+                table.insert(data.tasks,{id=id,cost=row.cost,rewards=row.reward_list,duration=row.time*60})
+            end
+        end
+        for i,pair in ipairs(settings.activity_hero_challenge_task_line_num.value) do
+            local row=conditions[pair[2]]
+            assert(pair[1]==i and row.type==11206 and row.params[1]==53100)
+            table.insert(data.lines,{id=row.id,goal=row.params[2]})
+        end
+        assert(data.speed>0 and data.choices<=#data.tasks and #data.refresh>0)
         local plans=require('ActivityHeroChallengeScheduleCfg')
         for _,id in ipairs(plans.all) do
             local row=plans[id]
-            if row.activity_id==242841 and (row.server_type==6 or row.server_type==7) then
+            if row.activity_id==242841 and (row.server_type==6 or row.server_type==7 or row.server_type==8) then
                 table.insert(data.plans,{id=id,kind=row.server_type,score=row.score})
             end
         end
@@ -52,20 +73,20 @@ def _rules() -> dict:
         end
         return data
     end)()""")
-    for field in ('plans', 'puzzles', 'grills'):
+    for field in ('plans', 'puzzles', 'grills', 'tasks'):
         data[field] = {row['id']: row for row in data[field]}
     return data
 
 
 def _opened(activities: list, now: int) -> set:
-    """只有主活动与关联子活动同时在开放窗口内才提供对应小游戏."""
+    """委托依赖主活动, 两类小游戏另需各自关联的子活动同时开放."""
     rows = {row['activity_id']: row for row in activities if row['activity_id'] in (_MAIN, _PUZZLE, _GRILL)
             and row['state'] == 1 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)}
     parent = rows.get(_MAIN)
     if not parent or parent['template'] != 284:
         return set()
-    return {kind for kind, child, template in ((6, _PUZZLE, 287), (7, _GRILL, 286))
-            if child in parent['sub_activity_id_list'] and rows.get(child, {}).get('template') == template}
+    return {8} | {kind for kind, child, template in ((6, _PUZZLE, 287), (7, _GRILL, 286))
+                  if child in parent.get('sub_activity_id_list', ()) and rows.get(child, {}).get('template') == template}
 
 
 def _state(user: dict, day: int) -> tuple[dict, bool]:
@@ -105,8 +126,137 @@ def _schedule_page(state: dict) -> tuple:
     return 83017, dict(activity_id=_MAIN, schedule_list=state['schedule'])
 
 
+_RUNNING = 3
+
+
+def _candidates(day: int, refresh: int) -> list:
+    """没有官方权重时按业务日及刷新次数轮换配置顺序, 同一批不重复."""
+    rules = _rules()
+    ids = list(rules['tasks'])
+    return [ids[(day + refresh * rules['choices'] + i) % len(ids)] for i in range(rules['choices'])]
+
+
+def _entrust_state(user: dict, day: int, now: int) -> dict:
+    """核对已接委托和候选, 跨日只重置刷新次数和候选, 保留时间及累计纪念品."""
+    rules = _rules()
+    state = user.get('sp_hero_entrust')
+    if 'sp_hero_entrust' not in user:
+        state = dict(day=-1, refresh=0, earned=0, jobs=[], choices=[])
+    if (not isinstance(state, dict) or any(type(state.get(k)) is not int for k in ('day', 'refresh', 'earned'))
+            or not -1 <= state['day'] <= day or not 0 <= state['refresh'] <= rules['limit']
+            or not 0 <= state['earned'] <= 2_000_000_000 or not isinstance(state.get('jobs'), list)):
+        raise ValueError('委托存档无效')
+    choices = state.get('choices')
+    if (not isinstance(choices, list) or len(choices) > rules['choices']
+            or any(type(i) is not int or i not in rules['tasks'] for i in choices)
+            or len(set(choices)) != len(choices)):
+        raise ValueError('委托候选无效')
+    occupied = set()
+    capacity = _capacity(state)
+    for job in state['jobs']:
+        if not isinstance(job, dict) or any(type(job.get(k)) is not int for k in ('index', 'entrust_id', 'start_time')):
+            raise ValueError('委托记录无效')
+        index, start = job['index'], job['start_time']
+        if (index in occupied or not 1 <= index <= capacity or job['entrust_id'] not in rules['tasks']
+                or not 0 <= start <= now or index <= _RUNNING and not start
+                or index > _RUNNING and start and _end(job) > now):
+            raise ValueError('委托槽位无效')
+        occupied.add(index)
+    if any(not job['start_time'] for job in state['jobs']) and not occupied.issuperset(range(1, _RUNNING + 1)):
+        raise ValueError('存在空闲运行格的等待队列无效')
+    if state['day'] != day:
+        state.update(day=day, refresh=0, choices=_candidates(day, 0))
+    user['sp_hero_entrust'] = state
+    return state
+
+
+def _capacity(state: dict) -> int:
+    """前三格直接运行, 其余等待格按历史累计获得量解锁."""
+    return _RUNNING + sum(state['earned'] >= line['goal'] for line in _rules()['lines'])
+
+
+def _end(job: dict) -> int:
+    """按委托配置的分钟数换算完成时间."""
+    return job['start_time'] + _rules()['tasks'][job['entrust_id']]['duration']
+
+
+def _advance(state: dict, now: int) -> None:
+    """按接取顺序把等待任务换入最早空出的运行格, 已完成的任务保留至领奖."""
+    jobs = state['jobs']
+    for job in jobs:
+        if job['start_time']:
+            continue
+        ready = [row for row in jobs if row['index'] <= _RUNNING and _end(row) <= now]
+        if not ready:
+            break
+        done = min(ready, key=lambda row: (_end(row), row['index']))
+        job['start_time'] = _end(done)
+        done['index'], job['index'] = job['index'], done['index']
+
+
+def _history(state: dict) -> tuple:
+    """同步客户端用于判断等待槽位的三个历史条件."""
+    return 51001, dict(data_list=[dict(id=line['id'], data=state['earned']) for line in _rules()['lines']])
+
+
+def _entrust_request(state: dict, command: int, request: dict, now: int, response: dict) -> tuple:
+    """在账号副本处理刷新, 派遣, 撤销, 加速和批量领取, 由调用者统一结算库存."""
+    rules = _rules()
+    jobs, choices = state['jobs'], state['choices']
+    index = request.get('index')
+    costs, items = [], []
+    if command == 83007:
+        if state['refresh'] >= rules['limit']:
+            raise ValueError('委托刷新次数不足')
+        if state['refresh'] >= rules['free']:
+            costs = rules['refresh']
+        state['refresh'] += 1
+        response['entrust_id_list'] = state['choices'] = _candidates(state['day'], state['refresh'])
+        return costs, items
+    # 加速前先核验原槽位, 避免到期换槽后误扣下一项委托的券.
+    if command != 83018:
+        _advance(state, now)
+    slots = {row['index']: row for row in jobs}
+    job = slots.get(index)
+    if command == 83009:
+        task = request['entrust_id']
+        if job or not 1 <= index <= _capacity(state) or task not in choices:
+            raise ValueError('委托槽位或候选无效')
+        if index > _RUNNING and any(i not in slots or _end(slots[i]) <= now for i in range(1, _RUNNING + 1)):
+            raise ValueError('请先处理运行中的委托')
+        costs = rules['tasks'][task]['cost']
+        choices.remove(task)
+        jobs.append(dict(index=index, entrust_id=task, start_time=now if index <= _RUNNING else 0))
+    elif command == 83011:
+        if not job or job['start_time']:
+            raise ValueError('只能撤销等待中的委托')
+        items = rules['tasks'][job['entrust_id']]['cost']
+        jobs.remove(job)
+    elif command == 83018:
+        count = request['use_cnt']
+        if not job or not job['start_time'] or not 0 < count <= (_end(job) - now + rules['speed'] - 1) // rules['speed']:
+            raise ValueError('加速数量无效')
+        costs = [(54057, count)]
+        job['start_time'] -= min(_end(job) - now, count * rules['speed'])
+        _advance(state, now)
+    elif command == 83013:
+        indexes = request.get('index_list', [])
+        if not indexes or len(set(indexes)) != len(indexes):
+            raise ValueError('委托领取列表无效')
+        for key in indexes:
+            row = slots.get(key)
+            if not row or not row['start_time'] or _end(row) > now:
+                raise ValueError('委托尚未完成')
+            items.extend(rules['tasks'][row['entrust_id']]['rewards'])
+            jobs.remove(row)
+    elif command != 83040:
+        raise ValueError('未知委托请求')
+    response['begin_entrust_list'] = jobs
+    return costs, items
+
+
 def sp_challenge_pushes(user: dict, activities: list, daily: bool = False) -> list:
-    """先初始化主活动再下发日程,按子活动开放范围同步首通和每日奖励记录."""
+    """登录和跨日按业务日恢复委托队列, 累计条件, 日程及小游戏记录."""
     now = int(time.time())
     opened = _opened(activities, now)
     if not opened:
@@ -114,9 +264,15 @@ def sp_challenge_pushes(user: dict, activities: list, daily: bool = False) -> li
     state, changed = _state(user, business_day(now))
     if daily and not changed:
         return []
-    pushes = [(83016, dict(activity_id=_MAIN, begin_entrust_list=[], entrust_id_list=[],
-                          entrust_refresh_times=0, passed_chapter_level_list=[], train_list=[], challenge_times=0)),
-              _schedule_page(state)]
+    try:
+        entrust = _entrust_state(user, state['day'], now)
+    except ValueError:
+        return []
+    _advance(entrust, now)
+    pushes = [_history(entrust),
+              (83016, dict(activity_id=_MAIN, begin_entrust_list=entrust['jobs'], entrust_id_list=entrust['choices'],
+                           entrust_refresh_times=entrust['refresh'], passed_chapter_level_list=[], train_list=[],
+                           challenge_times=0)), _schedule_page(state)]
     if 6 in opened and not daily:
         pushes.append((83021, dict(stage_completed_list=state['cleared'])))
     if 7 in opened:
@@ -152,18 +308,23 @@ def _finish_one(state: dict, kind: int) -> bool:
 
 
 def sp_challenge_request(user: dict, command: int, request: dict) -> tuple:
-    """在账号副本结算日程和小游戏,按实际奖励与消耗同步库存."""
+    """在账号副本结算日程, 委托及小游戏, 按实际收支同步累计条件及库存."""
     now = int(time.time())
     opened = _opened(build_available_activities(), now)
-    if not opened or command in (83003, 83005) and request['activity_id'] != _MAIN:
+    if not opened or command not in (83022, 83024) and request.get('activity_id') != _MAIN:
         raise ValueError('特别挑战未开放')
     rules = _rules()
     state, _ = _state(user, business_day(now))
-    response, pushes, items, spent = dict(result=0), [], [], False
+    response, pushes, items, costs = dict(result=0), [], [], []
     if command == 83003:
         _set_schedule(state, request.get('schedule_info_list', []), opened)
         return response, pushes
-    if command == 83005:
+    entrust = _entrust_state(user, state['day'], now)
+    if command in (83007, 83009, 83011, 83013, 83018, 83040):
+        costs, items = _entrust_request(entrust, command, request, now, response)
+        if command == 83009 and _finish_one(state, 8):
+            pushes.append(_schedule_page(state))
+    elif command == 83005:
         score = sum(rules['plans'][row['schedule_id']]['score'] for row in state['schedule'] if row['is_finish'])
         if state['claimed'] or score < rules['goal']:
             raise ValueError('日程积分不足或已经领取')
@@ -188,8 +349,7 @@ def sp_challenge_request(user: dict, command: int, request: dict) -> tuple:
         elif auto:
             raise ValueError('已完成的拼图不能自动完成')
         if auto:
-            spend_items(user, [dict(id=53100, num=rules['cost'])])
-            spent = True
+            costs = [(53100, rules['cost'])]
         response.update(stage_id=stage, finished_list=cleared)
     elif command == 83022:
         stage, grade = rules['grills'].get(request['stage_id']), request['grade_id']
@@ -206,7 +366,16 @@ def sp_challenge_request(user: dict, command: int, request: dict) -> tuple:
         response.update(reward_recode=state['coins'], ticket_recode=state['tickets'])
     else:
         raise ValueError('未知特别挑战请求')
-    response['reward_list'] = give_items(user, [dict(id=item, num=num) for item, num in items]) if items else []
-    if spent or items:
+    if costs:
+        spend_items(user, [dict(id=item, num=num) for item, num in costs])
+    if items:
+        rewards = give_items(user, [dict(id=item, num=num) for item, num in items])
+        if command != 83011:
+            response['reward_list'] = rewards
+            coins = sum(row['num'] for row in rewards if row['id'] == 53100)
+            if coins:
+                entrust['earned'] = min(2_000_000_000, entrust['earned'] + coins)
+                pushes.append(_history(entrust))
+    if costs or items:
         pushes.extend(inventory_pushes(user))
     return response, pushes

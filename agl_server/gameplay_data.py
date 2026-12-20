@@ -19,7 +19,7 @@ _RECALL_TASK_ACTIVITY = 150041
 
 @lru_cache(maxsize=1)
 def client_catalog() -> dict:
-    """读取初始化配置，保留携友同行任务以便活动关闭时仍能跨日重置。"""
+    """保留携友同行跨日任务, 预览活动由独立的 28023 和 28024 处理."""
     return read_client_data('''(function()
         local result = {tasks={}, resources={}, equip_groups={}, teach={}, hero_teach={}, equip_suit_ids={}}
         local activities={}
@@ -31,7 +31,7 @@ def client_catalog() -> dict:
                 or c.type == 603 or c.type == 604 or c.type == 605 or c.type == 606
                 or c.type == 801 or c.type == 802 or c.type == 803 or c.type == 804 or c.type == 3007
                 or c.type == 901 or c.type == 902 or c.type == 903
-                or activities[c.activity_id] then
+                or (activities[c.activity_id] and c.type ~= 401 and c.type ~= 402) then
                 result.tasks[#result.tasks+1] = {id=id, type=c.type, phase=c.phase, need=c.need,
                     activity_id=c.activity_id, reward=c.reward, condition=c.condition,
                     additional_parameter=c.additional_parameter}
@@ -166,6 +166,7 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
     from .rogue_team import rogue_pushes
     from .big_month_card import big_month_card_pushes
     from .monthly_card import monthly_card_pushes
+    from .idol_competition import idol_competition_pushes
     now = int(time.time())
     catalog = client_catalog()
     data = [
@@ -175,6 +176,7 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
         *daily_pushes(user),
         *big_month_card_pushes(user),
         *monthly_card_pushes(user),
+        *idol_competition_pushes(user),
         (28001, task_data(user)),
         (28019, task_points(user)),
         (25009, {"daily_battle_list": [{"id": v['id'], "clear_times": v['clear_times']}
@@ -196,7 +198,7 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
 
 
 def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
-    """同步对应玩法的首领伤害、队伍锁、角色强化通关、成绩、收藏及领奖历史。"""
+    """同步航程, 挑战锁队及徽章, 心象梦魇成绩和各玩法的通关与领奖历史."""
     from .battle_progress import story_progress
     from .equip_exploration import exploration_pushes
     from .hero_oath import assignment_pushes
@@ -229,6 +231,12 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
     elif stage_type == 23:
         from .first_pass import first_pass_pushes
         data = first_pass_pushes(user, build_available_activities())
+    elif stage_type == 56:
+        from .sail_game import sail_battle_pushes
+        data = sail_battle_pushes(user)
+    elif stage_type == 57:
+        from .solo_heart_demon import solo_heart_pushes
+        data = solo_heart_pushes(user, build_available_activities())
     elif stage_type == 60:
         from .destroy_box import destroy_box_pushes
         data = destroy_box_pushes(user, build_available_activities())
@@ -241,6 +249,9 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
     elif stage_type == 68:
         from .hero_enhance import hero_enhance_pushes
         data = hero_enhance_pushes(user, build_available_activities())
+    elif stage_type == 69:
+        from .reforge import reforge_pushes
+        data = reforge_pushes(user, build_available_activities())
     elif stage_type in (28, 29):
         from .summer_missions import summer_mission_pushes
         data = summer_mission_pushes(user, build_available_activities(), stage_type)
@@ -261,6 +272,9 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
         data = affix_select_pushes(user, build_available_activities(), stage_type)
     elif stage_type == 82:
         data = [(75025, {'score': user.get('mult_heart_demon_score', 0)})]
+    elif stage_type in (88, 90, 91):
+        from .core_challenge import core_challenge_pushes
+        data = core_challenge_pushes(user, build_available_activities(), stage_type)
     elif stage_type == 93:
         from .neural_matrix import neural_data, neural_state
         data = [(89801, neural_data(user)), (89811, {'score': neural_state(user)['last_score']})]

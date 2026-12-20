@@ -8,6 +8,7 @@ from .currency_data import build_currency_balances
 from .gameplay_protocol import read_client_data
 from .resident_catalog import append_unique, resident_config
 from .resident_points import point_reward_history, point_reward_index
+from .spring_shop import SPRING_SHOP
 
 BOARD_REWARD_PHASES = {280004, 280005, 280006}
 MINIGAME_COMMANDS = {24052, 24054, 12120, 60054, 61048, 61050, 84332, 84334, 85102,
@@ -34,7 +35,10 @@ def pub_level_complete(pub: dict, level: int) -> bool:
 
 
 def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: bool) -> list[dict]:
-    """整批核验排期与积分，培养活动使用当期专属货币，词缀使用子关总分。"""
+    """整批核验排期与积分, 团雪按单关成绩判断, 排除需要专属领奖入口的档位."""
+    from .push_snowball import SNOWBALL_STAGES, push_snowball_scores
+    from .sail_game import SAIL_ACTIVITY
+    from .tower_game import tower_game_catalog
     from .cultivate_hero import cultivate_coin
     from .spring_blessing import PREHEAT, WELFARE, spring_blessing_score
     from .capture_game import CAPTURE_REWARDS, capture_scores
@@ -53,12 +57,19 @@ def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: 
     open_phases = None
     open_affix = None
     captures = None
+    snowball = None
     pairs = []
     for item in ids:
         cfg = index.get(item)
         if cfg is None:
             raise ValueError('积分奖励编号不存在')
         activity = cfg['activity_id']
+        if activity == SAIL_ACTIVITY:
+            raise ValueError('航海钓鱼奖励仅在航程结束时发放')
+        if activity in tower_game_catalog():
+            raise ValueError('塔防奖励需通过专属活动领取')
+        if activity == SPRING_SHOP:
+            raise ValueError('春节商店奖励必须指定自选序号')
         if activity == 91501:
             raise ValueError('回廊奖励需按子活动领取')
         if activity == 71271:
@@ -74,7 +85,13 @@ def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: 
                 raise ValueError('棋盘探索阶段尚未开放')
         elif board_only:
             raise ValueError('奖励不属于棋盘探索')
-        if cfg['need_item_id']:
+        if activity in SNOWBALL_STAGES:
+            if snowball is None:
+                snowball = push_snowball_scores(user, build_available_activities())
+            if activity not in snowball:
+                raise ValueError('团雪关卡未开放或成绩无效')
+            score = snowball[activity]
+        elif cfg['need_item_id']:
             score = balances.get(cfg['need_item_id'], 0)
         elif activity in (PREHEAT, WELFARE):
             score = spring_blessing_score(user, activity, item, history)
