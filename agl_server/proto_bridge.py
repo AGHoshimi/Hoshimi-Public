@@ -541,14 +541,16 @@ setmetatable(_G, {{
         end)()"""
         return self.run_lua_expr(expr)
 
-    def encode_sc_15009(self, balances: dict[int, int] | None = None) -> bytes:
-        """按 ItemCfg 分类下发全部原生货币，材料代币通过 17009 下发。"""
+    def encode_sc_15009(self, balances: dict[int, int] | None = None,
+                        fatigue_time: int | None = None) -> bytes:
+        """登录时保留已保存的体力恢复时间, 未保存时使用当前时间."""
         balances = build_currency_balances() if balances is None else balances
         pairs = [(cid, balances[cid]) for cid in NATIVE_CURRENCY_IDS]
         spec = ",".join(f"{{{cid},{num}}}" for cid, num in pairs)
+        recovery = 'os.time()' if fatigue_time is None else str(int(fatigue_time))
         expr = f"""(function()
             local m = _G.p15.sc_15009()
-            m.last_fatigue_recover_time = os.time()
+            m.last_fatigue_recover_time = {recovery}
             local spec = {{{spec}}}
             for _, pair in ipairs(spec) do
                 local c = m.currency_list:add()

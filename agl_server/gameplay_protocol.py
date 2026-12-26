@@ -56,11 +56,78 @@ def read_client_data(expression: str):
     return json.loads(raw)
 
 
+def _read_varint(raw: bytes, offset: int) -> tuple[int, int]:
+    """读取 protobuf 无符号变长整数, 返回数值和下一偏移."""
+    value = 0
+    shift = 0
+    while offset < len(raw):
+        byte = raw[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, offset
+        shift += 7
+        if shift >= 64:
+            break
+    raise ValueError('protobuf 变长整数无效')
+
+
+def _write_varint(value: int) -> bytes:
+    """编码 protobuf 无符号变长整数."""
+    output = bytearray()
+    while value >= 0x80:
+        output.append((value & 0x7F) | 0x80)
+        value >>= 7
+    output.append(value)
+    return bytes(output)
+
+
+def _repair_chat_page_lengths(payload: bytes) -> bytes:
+    """修正 Lua 编码器对大于 uint32 的聊天消息号少算嵌套长度的问题."""
+    repaired = bytearray()
+    offset = 0
+    while offset < len(payload):
+        field_key, key_end = _read_varint(payload, offset)
+        if field_key != 0x0A:
+            return payload
+        declared_size, content_start = _read_varint(payload, key_end)
+        scan_offset = content_start
+        actual_end = content_start + declared_size
+        found_chat_bubble = False
+        while scan_offset < len(payload):
+            nested_key, nested_key_end = _read_varint(payload, scan_offset)
+            wire_type = nested_key & 7
+            scan_offset = nested_key_end
+            if wire_type == 0:
+                _, scan_offset = _read_varint(payload, scan_offset)
+            elif wire_type == 2:
+                nested_size, scan_offset = _read_varint(payload, scan_offset)
+                scan_offset += nested_size
+            elif wire_type == 1:
+                scan_offset += 8
+            elif wire_type == 5:
+                scan_offset += 4
+            else:
+                return payload
+            if nested_key >> 3 == 9:
+                actual_end = scan_offset
+                found_chat_bubble = True
+                break
+        if not found_chat_bubble or actual_end > len(payload):
+            return payload
+        content = payload[content_start:actual_end]
+        repaired.extend(_write_varint(field_key))
+        repaired.extend(_write_varint(len(content)))
+        repaired.extend(content)
+        offset = actual_end
+    return bytes(repaired)
+
+
 def encode_message(command: int, values: dict, direction: str = 'sc') -> bytes:
     """按描述递归编码，缺失的必填 uint64 使用数值零，避免把文本默认值交给编码器。"""
     if direction not in ('cs', 'sc'):
         raise ValueError('协议方向必须为 cs 或 sc')
-    return get_bridge().run_lua_expr(f'''(function()
+    payload = get_bridge().run_lua_expr(f'''(function()
         local function fill(message, data)
             local descriptor = getmetatable(message)._descriptor
             local known = {{}}
@@ -91,6 +158,9 @@ def encode_message(command: int, values: dict, direction: str = 'sc') -> bytes:
         fill(message, {lua_value(values)})
         return message:SerializeToString()
     end)()''')
+    if command == 27023 and direction == 'sc':
+        return _repair_chat_page_lengths(payload)
+    return payload
 
 
 def decode_message(command: int, payload: bytes, direction: str = 'cs') -> dict:

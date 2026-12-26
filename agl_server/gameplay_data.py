@@ -19,7 +19,7 @@ _RECALL_TASK_ACTIVITY = 150041
 
 @lru_cache(maxsize=1)
 def client_catalog() -> dict:
-    """保留携友同行跨日任务, 预览活动由独立的 28023 和 28024 处理."""
+    """缓存普通和公会任务, 公会资格随账号筛选, 预览任务另由 28023 和 28024 处理."""
     return read_client_data('''(function()
         local result = {tasks={}, resources={}, equip_groups={}, teach={}, hero_teach={}, equip_suit_ids={}}
         local activities={}
@@ -28,9 +28,10 @@ def client_catalog() -> dict:
         for _, id in ipairs(cfg.all) do
             local c = cfg[id] or require('AssignmentCfg2')[id]
             if c.type == 3 or c.type == 5 or c.type == 6 or c.type == 7 or c.type == 8 or c.type == 9
-                or c.type == 603 or c.type == 604 or c.type == 605 or c.type == 606
+                or c.type == 11 or c.type == 603 or c.type == 604 or c.type == 605 or c.type == 606
                 or c.type == 801 or c.type == 802 or c.type == 803 or c.type == 804 or c.type == 3007
                 or c.type == 901 or c.type == 902 or c.type == 903
+                or (c.activity_id == 282961 and c.type == 3002 and c.condition == 51301)
                 or (activities[c.activity_id] and c.type ~= 401 and c.type ~= 402) then
                 result.tasks[#result.tasks+1] = {id=id, type=c.type, phase=c.phase, need=c.need,
                     activity_id=c.activity_id, reward=c.reward, condition=c.condition,
@@ -71,11 +72,16 @@ def passport_data(user: dict) -> dict:
 
 
 def story_phase(user: dict) -> int:
-    """按章节汇总任务的领取状态决定当前剧情阶段，全部领完时停在最后阶段。"""
+    """从配置确认的存档阶段起检查汇总奖励, 缺少更早的领取历史时不重开旧阶段."""
     catalog = client_catalog()['tasks']
     saved = user.get('tasks', {})
     phases = sorted({cfg['phase'] for cfg in catalog if cfg['type'] == 3})
+    floor = user.get('assignment_phase')
+    if type(floor) is not int or floor not in phases:
+        floor = 0
     for phase in phases:
+        if phase < floor:
+            continue
         box = next((cfg for cfg in catalog if cfg['type'] == 3 and cfg['phase'] == phase
                     and cfg['condition'] == 500), None)
         if box and not saved.get(str(box['id']), {}).get('complete_flag'):
@@ -84,7 +90,9 @@ def story_phase(user: dict) -> int:
 
 
 def task_data(user: dict) -> dict:
-    """按排期、携友同行资格、剧情阶段和有效期筛选列表、进度及领奖共用的任务。"""
+    """按排期、主子活动资格、年兽战绩、公会归属、剧情阶段和有效期统一筛选任务."""
+    from .local_guild import _guild
+    in_guild = _guild(user) is not None
     if 'resident_rogue' in user:
         from .resident_tasks import update_rogue_tasks
         update_rogue_tasks(user)
@@ -102,16 +110,27 @@ def task_data(user: dict) -> dict:
     if 'mult_heart_demon' in user:
         from .mult_heart_demon import update_demon_tasks
         update_demon_tasks(user)
-    saved = user.get("tasks", {})
     now = int(time.time())
     phase = story_phase(user)
     tasks = []
-    activities = {cfg['activity_id'] for cfg in build_available_activities() if cfg['state'] == 1}
+    schedule = build_available_activities()
+    activities = {cfg['activity_id'] for cfg in schedule if cfg['state'] == 1}
+    if 222721 in activities:
+        from .india_nian import update_india_nian_tasks
+        if not update_india_nian_tasks(user, schedule):
+            activities.remove(222721)
+    saved = user.get("tasks", {})
+    if activities.intersection((242841, 240045, 240046)):
+        from .sp_hero_challenge import sp_task_activities
+        activities.difference_update((242841, 240045, 240046))
+        activities.update(sp_task_activities(schedule, now))
     if _RECALL_TASK_ACTIVITY in activities:
         from .activity_recall import recall_tasks_open
         if 152051 not in activities or not recall_tasks_open(user):
             activities.remove(_RECALL_TASK_ACTIVITY)
     for cfg in client_catalog()["tasks"]:
+        if cfg['type'] == 11 and not in_guild:
+            continue
         if cfg["activity_id"] and cfg["activity_id"] not in activities:
             continue
         if cfg["type"] == 3 and cfg["phase"] != phase:
@@ -140,14 +159,39 @@ def task_points(user: dict) -> dict:
                          "get_id_list": saved.get(str(id), {}).get("claimed", [])} for id in (1, 2, 3)]}
 
 
+def _equip_number(value) -> int | None:
+    """兼容旧档中的整值小数, 只下发协议可表示的无符号整数."""
+    if type(value) in (int, float) and 0 <= value < 1 << 32 and value == int(value):
+        return int(value)
+    return None
+
+
 def equip_battle_data(user: dict) -> dict:
-    """选择有效刻印关卡组和默认套装，避免客户端刷新界面索引空配置。"""
-    suit = user.get("equip_up_suit")
-    if suit not in equip_suit_ids():
-        suit = equip_suit_ids()[0]
-    return {"stage_base_id": client_catalog()["equip_groups"][0], "equip_suit_id": suit,
-            "next_refresh_time": int(time.time()) + 86400,
-            "insure_list": [{"difficulty": i, "insure_times": 0} for i in range(1, 7)]}
+    """优先恢复已有刻印关卡和套装, 新账号和缺少保底记录的难度从零开始."""
+    stored = user.get('equip_battle')
+    if not isinstance(stored, dict):
+        stored = {}
+    groups = client_catalog()['equip_groups']
+    group = _equip_number(stored.get('stage_base_id'))
+    suits = equip_suit_ids()
+    suit = _equip_number(stored.get('equip_suit_id'))
+    if suit not in suits:
+        suit = _equip_number(user.get('equip_up_suit'))
+    refresh = _equip_number(stored.get('next_refresh_time'))
+    counts = [0] * 7
+    rows = stored.get('insure_list')
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            difficulty = _equip_number(row.get('difficulty'))
+            count = _equip_number(row.get('insure_times'))
+            if difficulty in range(1, 7) and count is not None:
+                counts[difficulty] = count
+    return dict(stage_base_id=group if group in groups else groups[0],
+                equip_suit_id=suit if suit in suits else suits[0],
+                next_refresh_time=refresh if refresh is not None else int(time.time()) + 86400,
+                insure_list=[dict(difficulty=i, insure_times=counts[i]) for i in range(1, 7)])
 
 
 def equip_suit_ids() -> list[int]:
@@ -166,7 +210,6 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
     from .rogue_team import rogue_pushes
     from .big_month_card import big_month_card_pushes
     from .monthly_card import monthly_card_pushes
-    from .idol_competition import idol_competition_pushes
     now = int(time.time())
     catalog = client_catalog()
     data = [
@@ -176,7 +219,6 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
         *daily_pushes(user),
         *big_month_card_pushes(user),
         *monthly_card_pushes(user),
-        *idol_competition_pushes(user),
         (28001, task_data(user)),
         (28019, task_points(user)),
         (25009, {"daily_battle_list": [{"id": v['id'], "clear_times": v['clear_times']}
@@ -198,7 +240,7 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
 
 
 def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
-    """同步航程, 挑战锁队及徽章, 心象梦魇成绩和各玩法的通关与领奖历史."""
+    """同步航程、锁队和通关历史, 已在结算前发送的擂台与分区页面不重复推送."""
     from .battle_progress import story_progress
     from .equip_exploration import exploration_pushes
     from .hero_oath import assignment_pushes
@@ -301,7 +343,7 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
         from .hero_trial import trial_pushes
         data = [(47003, hero_teaching(user))] if stage_type == 20 else []
         data += trial_pushes(user, build_available_activities(), stage_type)
-    elif stage_type == 41:
+    elif stage_type in (41, 62, 80):
         data = []
     elif stage_type == 40:
         data = exploration_pushes(user)
