@@ -32,7 +32,7 @@ def advance_activity_task(tasks: dict, task_id: int, value: int) -> bool:
 
 
 def refresh_task_periods(user: dict, now: int | None = None) -> None:
-    """按业务日与周重置任务和邀约次数, 预览只重置 401 类每日任务."""
+    """按业务日与周重置任务和邀约次数, 公会任务跟随周任务重置."""
     from .gameplay_data import _RECALL_TASK_ACTIVITY, client_catalog
     day = business_day(int(time.time()) if now is None else now)
     if 'invite_plot' in user:
@@ -53,7 +53,7 @@ def refresh_task_periods(user: dict, now: int | None = None) -> None:
                 daily = kind == 6 and cfg['type'] == 3001 and cfg['activity_id'] in _DAILY_ACTIVITIES
                 recall = kind == 6 and cfg['type'] == 205 and cfg['activity_id'] == _RECALL_TASK_ACTIVITY
                 opening = cfg['activity_id'] == NEW_SERVER and cfg['type'] == (1001 if kind == 6 else 1002)
-                if cfg['type'] == kind or daily or recall or opening:
+                if cfg['type'] == kind or daily or recall or opening or (kind == 5 and cfg['type'] == 11):
                     tasks.pop(str(cfg['id']), None)
             user.setdefault('task_points', {}).pop('1' if kind == 6 else '3', None)
             if kind == 5:
@@ -62,7 +62,7 @@ def refresh_task_periods(user: dict, now: int | None = None) -> None:
 
 
 def update_task_progress(user: dict, condition: int, amount: int = 1, parameter: int = 0) -> bool:
-    """按配置更新登录和分享等事件，线索与携友同行累计登录按业务日去重。"""
+    """按配置分发事件, 周登录任务 100009 和公会登录按业务日去重, 采购匹配商店列表, 周任务领取只累计到公会任务."""
     from .gameplay_data import _RECALL_TASK_ACTIVITY, client_catalog, task_data
     active = {row['id'] for row in task_data(user)['assignment_list']}
     changed = False
@@ -76,17 +76,24 @@ def update_task_progress(user: dict, condition: int, amount: int = 1, parameter:
             if not opening:
                 continue
         params = cfg.get('additional_parameter') or []
-        if params and params[0] not in (0, parameter):
+        if condition == 500 and cfg['type'] != 11:
+            continue
+        if cfg['type'] == 11 and condition == 600:
+            if parameter not in params[0]:
+                continue
+        elif params and params[0] not in (0, parameter):
             continue
         entry = user.setdefault('tasks', {}).setdefault(str(cfg['id']), {'progress': 0, 'complete_flag': 0})
         if entry['complete_flag'] == 0:
             increment = amount
-            recall_login = condition == 1 and cfg['activity_id'] == _RECALL_TASK_ACTIVITY and cfg['type'] == 206
-            if recall_login:
+            daily_login = condition == 1 and (
+                (cfg['type'] == 5 and cfg['id'] == 100009) or cfg['type'] == 11
+                or (cfg['activity_id'] == _RECALL_TASK_ACTIVITY and cfg['type'] == 206))
+            if daily_login:
                 if amount <= 0:
                     continue
                 increment = 1
-            if recall_login or (condition == 1 and cfg['activity_id'] in _CLUE_TASK_ACTIVITIES):
+            if daily_login or (condition == 1 and cfg['activity_id'] in _CLUE_TASK_ACTIVITIES):
                 day = business_day(int(time.time()))
                 if entry.get('login_day', -1) >= day:
                     continue
@@ -113,7 +120,7 @@ def claim_available_task_points(user: dict, point_id: int) -> list[dict]:
 
 
 def claim_tasks(user: dict, ids: list[int], task_type: int = 0) -> dict:
-    """整批校验进度、盖章章节和新服活动资格，日周空列表领取活跃度奖励。"""
+    """整批校验任务并分账, 按已领取的周任务数和金色雨花环数量推进后续任务."""
     from .gameplay_data import client_catalog, task_data
     active = {row['id'] for row in task_data(user)['assignment_list']}
     catalog = {cfg['id']: cfg for cfg in client_catalog()['tasks']}
@@ -123,6 +130,7 @@ def claim_tasks(user: dict, ids: list[int], task_type: int = 0) -> dict:
     if (not ids and task_type not in (6, 5)) or len(set(ids)) != len(ids):
         raise ValueError('任务列表为空或重复')
     rewards = []
+    weekly = guild_count = 0
     for task_id in ids:
         cfg = catalog.get(task_id)
         if cfg and cfg['activity_id'] == STAMP_ACTIVITY and not stamp_task_open(task_id):
@@ -132,14 +140,30 @@ def claim_tasks(user: dict, ids: list[int], task_type: int = 0) -> dict:
         progress = user.get('tasks', {}).get(str(task_id), {})
         if task_id not in active or not cfg or progress.get('complete_flag') or progress.get('progress', 0) < cfg['need']:
             raise ValueError('任务尚未完成或奖励已领取')
+        weekly += cfg['type'] == 5
+        guild_count += cfg['type'] == 11
         rewards.extend({'id': item, 'num': amount} for item, amount in cfg['reward'])
+    personal = rewards
+    if guild_count or task_type == 11:
+        if guild_count != len(ids) or task_type not in (0, 11):
+            raise ValueError('公会任务类型不符')
+        from .guild_income import _credit_guild_income
+        assets = (52001, 52002, 52003)
+        income = [row for row in rewards if row['id'] in assets]
+        personal = [row for row in rewards if row['id'] not in assets]
+        _credit_guild_income(user['local_guild'], income, business_day(int(time.time())))
     for task_id in ids:
         user['tasks'][str(task_id)]['complete_flag'] = 1
     if regression:
         retrieve_id, count = regression_catalog()['retrieve']
         if retrieve_id in ids:
             regression['find_time'] = regression.get('find_time', 0) + count
-    grant_rewards(user, rewards)
+    grant_rewards(user, personal)
+    wreaths = sum(row['num'] for row in personal if row['id'] == 53101)
+    if wreaths:
+        update_task_progress(user, 302, wreaths, 53101)
+    if weekly and 'local_guild' in user:
+        update_task_progress(user, 500, weekly, 5)
     update_task_progress(user, 300, sum(r['num'] for r in rewards if r['id'] == 22), 22)
     point_id = {6: 1, 5: 3}.get(task_type)
     if point_id:

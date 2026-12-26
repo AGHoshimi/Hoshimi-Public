@@ -323,6 +323,12 @@ CORE_CURRENCY_FIELDS = {1: 'diamond', 2: 'gold', 4: 'stamina', 36: 'draw_tickets
                         31: 'flower', 30: 'flower_ios', 32: 'flower_free'}
 
 
+def fatigue_recover_time(user: dict, fallback: int | None = None) -> int | None:
+    """优先返回存档的合法体力恢复时间, 保留零值."""
+    saved = user.get('last_fatigue_recover_time')
+    return saved if type(saved) is int and 0 <= saved < 1 << 32 else fallback
+
+
 def build_currency_balances(user: dict | None = None) -> dict[int, int]:
     """补齐有效余额；已保存的核心字段优先，其他货币按 ID 覆盖默认值。"""
     user = user or {}

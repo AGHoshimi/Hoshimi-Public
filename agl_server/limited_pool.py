@@ -89,7 +89,7 @@ def limited_pool_pushes(user: dict, activities: list[dict]) -> list:
 
 
 def limited_pool_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
-    """按剩余份数无放回抽取。表情 90006 对应的 143 已由登录 12039 解锁。"""
+    """按剩余份数无放回抽取, 表情同其他奖品一起结算."""
     pool = _pools().get(request['pool_id'])
     count = request['draw_num']
     if (command != 76102 or not pool or pool['activity'] != request['activity_id']
@@ -109,10 +109,8 @@ def limited_pool_request(user: dict, command: int, request: dict) -> tuple[dict,
                 taken[key] = taken.get(key, 0) + 1
                 remaining -= 1
                 draws.append(key)
-                if entry['item'] != 90006:
-                    items.append({'id': entry['item'], 'num': entry['amount']})
+                items.append({'id': entry['item'], 'num': entry['amount']})
                 break
-    if items:
-        give_items(user, items)
+    give_items(user, items)
     user.setdefault('reward_pool_history', {})[str(pool['id'])] = _rows(pool, taken)
     return {'result': 0, 'reward_list': draws}, inventory_pushes(user)

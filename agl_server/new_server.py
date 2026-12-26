@@ -135,31 +135,43 @@ def new_server_pushes(user: dict, activities: list[dict]) -> list[tuple]:
     })]
 
 
+def draw_capsule_slots(remaining: list[int], times: int) -> list[int | None]:
+    """新服和回归按剩余份数等概率无放回抽取, 原地扣减余量, 耗尽后以 None 表示兜底."""
+    total = sum(remaining)
+    slots = []
+    for _ in range(times):
+        if not total:
+            slots.append(None)
+            continue
+        position = secrets.randbelow(total)
+        for index, count in enumerate(remaining):
+            if position < count:
+                remaining[index] -= 1
+                total -= 1
+                slots.append(index)
+                break
+            position -= count
+    return slots
+
+
 def _capsules(user: dict, state: dict, times: int) -> tuple[list, list]:
-    """按剩余份数等概率无放回抽取，响应逐次返回池编号，实际物品另入库存。"""
+    """新服缺省奖项按满额起算, 只记录抽中过的奖项, 回包保留逐次奖池编号."""
     if not 1 <= times <= 10:
         raise ValueError('新服扭蛋次数无效')
     cfg = _catalog()
     spend_items(user, [{'id': cfg['coin'], 'num': times * cfg['cost']}])
     left = state['remaining']
-    total = sum(left.get(str(row['id']), row['total']) for row in cfg['pool'])
+    remaining = [left.get(str(row['id']), row['total']) for row in cfg['pool']]
     results, pairs = [], []
-    for _ in range(times):
-        if total == 0:
+    for index in draw_capsule_slots(remaining, times):
+        if index is None:
             results.append({'id': 0, 'num': 1})
             pairs.append(cfg['fallback'])
             continue
-        position = secrets.randbelow(total)
-        for row in cfg['pool']:
-            key = str(row['id'])
-            count = left.get(key, row['total'])
-            if position < count:
-                left[key] = count - 1
-                total -= 1
-                results.append({'id': row['id'], 'num': 1})
-                pairs.append(row['item'])
-                break
-            position -= count
+        row = cfg['pool'][index]
+        left[str(row['id'])] = remaining[index]
+        results.append({'id': row['id'], 'num': 1})
+        pairs.append(row['item'])
     return results, pairs
 
 

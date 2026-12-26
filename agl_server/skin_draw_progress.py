@@ -2,7 +2,7 @@
 
 import secrets
 
-from .battle_rewards import grant_rewards, spend_items
+from .battle_rewards import grant_rewards, reward_item, spend_items, unlocked_chat_stickers
 from .currency_data import build_currency_balances
 from .skin_draw_catalog import skin_catalog, skin_pools, pool_main, skin_activities
 
@@ -56,7 +56,7 @@ def next_page(state: dict, pool: dict) -> None:
 
 
 def owns_unique(user: dict, item: dict) -> bool:
-    """校验皮肤、场景、头像框和表情的永久拥有状态，供重复兑换使用。"""
+    """按永久拥有记录判重, 表情使用配置映射的聊天编号而非材料余额."""
     iid, kind = item['id'], item['type']
     if kind == 8:
         return iid in user.get('owned_skins', []) or any(iid in h['skins'] for h in user.get('heroes', []))
@@ -67,7 +67,7 @@ def owns_unique(user: dict, item: dict) -> bool:
         from .profile_data import profile_data
         return iid in {r['id'] for r in profile_data(user)['poster_background_list']}
     if kind == 20:
-        return user.get('materials', {}).get(str(iid), 0) > 0
+        return reward_item(iid)['sticker'] in unlocked_chat_stickers(user)
     return False
 
 

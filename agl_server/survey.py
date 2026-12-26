@@ -67,3 +67,51 @@ def update_survey(user: dict, command: int, request: dict) -> bool:
         return False
     user[key] = value
     return True
+
+
+def survey_data(user: dict, now: int) -> dict:
+    """只展示有效期内且编号唯一的服务端问卷, 领奖复用相同的资格和附件."""
+    rows = user.get('survey_list', [])
+    result = []
+    seen = set()
+    if not isinstance(rows, list):
+        return {'survey_list': []}
+    for row in rows:
+        if not isinstance(row, dict):
+            return {'survey_list': []}
+        fields = ('id', 'type', 'start_time', 'stop_time', 'status', 'chapter', 'chapter_type')
+        if (any(type(row.get(k)) is not int or not 0 <= row[k] < 2**32 for k in fields)
+                or not row['id'] or row['id'] in seen or row['status'] not in (0, 1, 2)):
+            return {'survey_list': []}
+        seen.add(row['id'])
+        if not row['start_time'] <= now < row['stop_time']:
+            continue
+        texts = ('question_num', 'url', 'name')
+        items = row.get('attachment_list', [])
+        if (any(not isinstance(row.get(k), str) for k in texts) or not isinstance(items, list)
+                or any(not isinstance(item, dict) or any(type(item.get(k)) is not int for k in ('id', 'num'))
+                       for item in items)):
+            continue
+        try:
+            attachments = validate_rewards(items) if items else []
+        except ValueError:
+            continue
+        result.append({**{key: row[key] for key in fields + texts}, 'attachment_list': attachments})
+    return {'survey_list': result}
+
+
+def claim_survey(user: dict, command: int, request: dict) -> tuple:
+    """按客户端的完成状态 1 领取一次附件, 领取标记 2 和库存一起提交."""
+    from .battle_rewards import inventory_pushes
+    from .item_catalog import give_items
+
+    rows = survey_data(user, int(time.time()))['survey_list']
+    row = next((entry for entry in rows if entry['id'] == request['id']), None)
+    if row is None or not row['attachment_list']:
+        return dict(result=6902), [], []
+    if row['status'] != 1:
+        return dict(result=6901 if row['status'] == 2 else 6900), [], []
+    rewards = give_items(user, row['attachment_list'])
+    saved = next(entry for entry in user['survey_list'] if entry['id'] == row['id'])
+    saved['status'] = 2
+    return dict(result=0, item_list=rewards), [], inventory_pushes(user)

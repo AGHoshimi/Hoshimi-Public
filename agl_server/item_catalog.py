@@ -54,12 +54,14 @@ def validate_rewards(rewards: list[dict]) -> list[dict]:
 
 
 def give_items(user: dict, rewards: list[dict]) -> list[dict]:
-    """向账号库存发放有效物品，保存由调用方与其他账号变更一起完成。"""
+    """校验余额并发奖, 旧材料数量不限制聊天表情解锁, 由调用方统一保存."""
     from .battle_rewards import grant_rewards
     from .currency_data import build_currency_balances
     values = validate_rewards(rewards)
     balances = build_currency_balances(user)
     for reward in values:
+        if item_catalog()[reward['id']]['type'] == 20:
+            continue
         if balances.get(reward['id'], user.get('materials', {}).get(str(reward['id']), 0)) + reward['num'] > 2_000_000_000:
             raise ValueError('发放后余额超过 2000000000')
     grant_rewards(user, values)

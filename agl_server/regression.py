@@ -1,25 +1,36 @@
-"""新版回归周期与旧版签到、礼包和 BP 领奖。"""
+"""新版回归周期与旧版签到, 礼包, 扭蛋和 BP 领奖."""
 
 from datetime import date
 from functools import lru_cache
 import time
 
 from .activity_data import build_available_activities
+from .battle_rewards import spend_items
 from .gameplay_protocol import read_client_data
 from .item_catalog import give_items
+from .new_server import draw_capsule_slots
 from .server_clock import business_day, refresh_hour
 
 
 @lru_cache(maxsize=1)
 def legacy_regression_catalog():
-    """读取旧版的签到、礼包、BP 门槛和奖励，不把奖池总数解释成抽取概率。"""
+    """按版本加载旧版签到, 礼包, BP 档位以及扭蛋费用和奖池上限."""
     return read_client_data('''(function()
         local cfg,signs,bp=require('RegressionCfg'),require('SignCfg'),require('RegressionBPTaskCfg')
         local settings=require('GameSetting')
-        local result={duration=settings.return_duration_time.value[1],versions={}}
+        local loaded,prizes=pcall(require,'RegressionCapsuleToysCfg')
+        local result={duration=settings.return_duration_time.value[1],versions={},
+            cost=(settings.regression_gashapon_cost or {}).value,
+            fallback=(settings.regression_gashapon_reward or {}).value}
         for _,id in ipairs(cfg.all) do
             local row=cfg[id]
-            local version={vs=id,gift=row.gift,signs={},bp={}}
+            local version={vs=id,gift=row.gift,signs={},bp={},pool={}}
+            if loaded then
+                for _,key in ipairs(row.gashapon or {}) do
+                    local prize=prizes[key]
+                    if prize then version.pool[tostring(key)]={total=prize.total,item=prize.reward} end
+                end
+            end
             for _,sign in ipairs(row.sign_reward) do
                 version.signs[#version.signs+1]={id=sign,reward=signs[sign].reward}
             end
@@ -119,17 +130,45 @@ def legacy_regression_pushes(user):
     return [(62001, page)]
 
 
+def _draw_legacy_capsules(user: dict, state: dict, version: dict, times: int) -> list:
+    """仅抽取旧周期明确保存的余量. 逐次返回奖项编号, 实际物品与消耗在同一副本内结算."""
+    rows = state.get('gashapon_reward')
+    if type(times) is not int or not 1 <= times <= 10 or not rows:
+        raise ValueError('旧版回归扭蛋次数或奖池无效')
+    cfg = legacy_regression_catalog()
+    cost, fallback = cfg.get('cost'), cfg.get('fallback')
+    for pair in (cost, fallback):
+        if not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int or n <= 0 for n in pair):
+            raise ValueError('旧版回归扭蛋费用或兜底无效')
+    prizes, remaining = [], []
+    for row in rows:
+        prize = version['pool'].get(str(row['id']))
+        if not prize or 'residual_num' not in row or row['residual_num'] > prize['total']:
+            raise ValueError('旧版回归扭蛋奖项或余量无效')
+        prizes.append(prize['item'])
+        remaining.append(row['residual_num'])
+    spend_items(user, [{'id': cost[0], 'num': cost[1] * times}])
+    results, rewards = [], []
+    for index in draw_capsule_slots(remaining, times):
+        key = 0 if index is None else rows[index]['id']
+        item, count = fallback if index is None else prizes[index]
+        results.append({'id': key, 'num': 1})
+        rewards.append({'id': item, 'num': count})
+    give_items(user, rewards)
+    for row, count in zip(rows, remaining):
+        row['residual_num'] = count
+    return results
+
+
 def legacy_regression_request(user, command, request):
-    """整批校验旧版领奖；缺少扭蛋概率时明确拒绝且不扣款。"""
+    """在旧版有效周期内处理扭蛋或整批校验并领取奖励."""
     active = legacy_regression_state(user)
     if not active:
         return {'result': 3300}, False
     state, version = active
     if command == 62006:
-        times = request.get('times', 0)
-        if type(times) is not int or not 1 <= times <= 10:
-            raise ValueError('回归扭蛋次数须为 1 至 10')
-        raise ValueError('缺少旧版回归扭蛋概率，无法结算')
+        draws = _draw_legacy_capsules(user, state, version, request.get('times', 0))
+        return {'result': 0, 'item_list': draws}, True
     refresh_legacy_regression(state, version, int(time.time()))
     if command == 62002:
         index = request.get('index', 0)
@@ -293,15 +332,17 @@ def advance_regression_tasks(user, condition, amount, parameter):
 
 
 def modern_regression_pushes(user):
-    """依次下发有效回归周期的签到和抽取状态."""
+    """依次下发当期签到和抽取状态, 旧档缺少的次数和标记沿用零值."""
     state = active_regression(user)
     if not state:
         return []
     data = {key: state[key] for key in ('end_timestamps', 'return_vs_id', 'return_level',
                                         'left_day', 'received_sign_list', 'pic_sign')}
     data.update(receive_sign_index=state['sign_days'] - len(state['received_sign_list']),
-                mul_times=0, find_time=state.get('find_time', 0), open_draw_sign=False)
-    return [(62011, data), (62019, {'other_sign': False, 'draw_over_sign': False})]
+                mul_times=state.get('mul_times', 0), find_time=state.get('find_time', 0),
+                open_draw_sign=state.get('open_draw_sign') is True)
+    draw = {'other_sign': state.get('other_sign') is True, 'draw_over_sign': state.get('draw_over_sign') is True}
+    return [(62011, data), (62019, draw)]
 
 
 def retrieve_regression_items(user, state):
