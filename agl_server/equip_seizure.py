@@ -117,15 +117,13 @@ def validate_battle(user: dict, battle: dict, now: int | None = None) -> dict:
 
 
 def seizure_wave_count(info: dict) -> int:
-    """只接受实际波次字段 15；字段 14 的关卡总波数仅用于限界。"""
-    reached, total = info.get('15'), info.get('14')
-    if (not isinstance(reached, list) or len(reached) < 2
-            or not isinstance(total, list) or len(total) < 2):
+    """按原生统计键 42 取波数, 缺项、重复或超过本地保护上限时不计分."""
+    from .activity_battle import activity_battle_records
+    try:
+        waves = activity_battle_records(info).get(42, 0)
+    except ValueError:
         return 0
-    wave, limit = reached[1], total[1]
-    if type(wave) is not int or type(limit) is not int or not 1 <= limit <= 100 or not 1 <= wave <= limit + 1:
-        return 0
-    return min(wave, limit)
+    return waves if waves <= 100 else 0
 
 
 def seizure_residual(wave_count: int) -> int:

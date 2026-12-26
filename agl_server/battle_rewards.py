@@ -3,7 +3,9 @@
 import random
 from functools import lru_cache
 
-from .currency_data import build_currency_balances, NATIVE_CURRENCY_IDS, MATERIAL_TOKEN_IDS, CORE_CURRENCY_FIELDS
+from .currency_data import (
+    build_currency_balances, fatigue_recover_time, NATIVE_CURRENCY_IDS, MATERIAL_TOKEN_IDS, CORE_CURRENCY_FIELDS,
+)
 from .gameplay_protocol import read_client_data, decode_message
 
 
@@ -30,10 +32,23 @@ def roll_drops(config: dict, times: int) -> list[dict]:
 
 @lru_cache(maxsize=1024)
 def reward_item(item_id: int) -> dict:
-    """读取奖励类型和刻印配置，独立实例不计入材料数量。"""
-    return read_client_data(f"(function() local c=require('ItemCfg')[{int(item_id)}] or require('ItemCfg2')[{int(item_id)}]; "
-                            f"return {{type=c and c.type or 0,icon=c and c.icon,equip=require('EquipCfg')[{int(item_id)}] "
-                            f"or require('EquipCfg2')[{int(item_id)}]}} end)()")
+    """缓存奖励类型和刻印配置, 聊天表情必须能从物品参数定位到有效表情."""
+    config = read_client_data(f"""(function()
+        local item=require('ItemCfg')[{int(item_id)}] or require('ItemCfg2')[{int(item_id)}]
+        local sticker=item and item.type==20 and item.param and item.param[1]
+        return {{type=item and item.type or 0,icon=item and item.icon,
+                sticker=sticker and require('ChatStickerCfg')[sticker] and sticker or nil,
+                equip=require('EquipCfg')[{int(item_id)}] or require('EquipCfg2')[{int(item_id)}]}}
+    end)()""")
+    if config['type'] == 20 and (type(config.get('sticker')) is not int or config['sticker'] <= 0):
+        raise ValueError('表情物品缺少有效的聊天表情编号')
+    return config
+
+
+def unlocked_chat_stickers(user: dict) -> list[int] | range:
+    """仅缺少解锁清单的旧账号沿用登录默认范围, 显式空清单表示尚未解锁."""
+    unlocked = user.get('unlocked_stickers')
+    return range(1, 381) if unlocked is None else unlocked
 
 
 def equipment_data(user: dict) -> dict:
@@ -55,7 +70,7 @@ def equipment_data(user: dict) -> dict:
 
 
 def grant_rewards(user: dict, rewards: list[dict]) -> None:
-    """累计货币与材料余额；既有货币默认余额作为更新起点。"""
+    """累计货币与材料, 聊天表情按配置编号解锁一次, 不计入材料."""
     balances = build_currency_balances(user)
     core = CORE_CURRENCY_FIELDS
     for reward in rewards:
@@ -90,6 +105,11 @@ def grant_rewards(user: dict, rewards: list[dict]) -> None:
                 advance_regression_tasks(user, 300, amount, item)
         else:
             cfg = reward_item(item)
+            if cfg['type'] == 20:
+                unlocked = unlocked_chat_stickers(user)
+                if cfg['sticker'] not in unlocked:
+                    user['unlocked_stickers'] = [*unlocked, cfg['sticker']]
+                continue
             if cfg['type'] in (8, 21):
                 from .inventory_usage import usable_item
                 from .skin_scene_data import grant_trial_item
@@ -161,9 +181,9 @@ def grant_rewards(user: dict, rewards: list[dict]) -> None:
             saved[str(item)] = saved.get(str(item), 0) + amount
 
 
-def inventory_currencies(balances: dict) -> dict:
-    """按交易后的余额生成货币通知，无需构建装备和材料列表。"""
-    return {'last_fatigue_recover_time': 0,
+def inventory_currencies(balances: dict, user: dict | None = None) -> dict:
+    """按交易后的余额生成货币通知, 并保留已保存的体力恢复时间."""
+    return {'last_fatigue_recover_time': fatigue_recover_time(user or {}, 0),
             'currency_list': [{'id': i, 'num': balances[i]} for i in NATIVE_CURRENCY_IDS]}
 
 
@@ -172,7 +192,7 @@ def inventory_pushes(user: dict) -> list[tuple]:
     balances = build_currency_balances(user)
     materials = {i: balances[i] for i in MATERIAL_TOKEN_IDS}
     materials.update({int(i): n for i, n in user.get('materials', {}).items()})
-    result = [(15009, inventory_currencies(balances)),
+    result = [(15009, inventory_currencies(balances, user)),
             (17009, {'material_list': [{'id': i, 'num': n, 'time_valid': 0} for i, n in materials.items()]}),
             (13009, equipment_data(user))]
     if user.get('account_template') == 'normal':

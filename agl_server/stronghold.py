@@ -58,6 +58,7 @@ def _state(user: dict) -> tuple[dict, dict, int]:
         raise ValueError('据点存档无效')
     levels, skills, rewards = stronghold_catalog()
     page = {key: row.get(key, []) for key in ('skill_list', 'stronghold_manual', 'exp_list', 'reward_id')}
+    page['room_skill_types'] = row.get('room_skill_types', {})
     _pairs(page['stronghold_manual'], 'id', 'use_times')
     if not _pairs(page['exp_list'], 'type', 'exp').keys() <= levels.keys():
         raise ValueError('据点周经验类型无效')
@@ -65,6 +66,12 @@ def _state(user: dict) -> tuple[dict, dict, int]:
     if (not isinstance(history, list) or any(type(i) is not int or i not in rewards for i in history)
             or len(set(history)) != len(history)):
         raise ValueError('据点领奖历史无效')
+    room_types = page['room_skill_types']
+    if (not isinstance(room_types, dict)
+            or any(not isinstance(room_id, str) or not room_id.isdigit() or int(room_id) <= 0
+                   or type(skill_type) is not int or skill_type not in levels
+                   for room_id, skill_type in room_types.items())):
+        raise ValueError('据点房间技能类型无效')
     learned = _pairs(page['skill_list'], 'id', 'level')
     used = 0
     for key, level in learned.items():
@@ -82,7 +89,9 @@ def stronghold_pushes(user: dict, activities: list[dict]) -> list[tuple]:
         page, _, _ = _state(user)
     except ValueError:
         return []
-    return [(65415, dict(activity_id=_MAIN, **page))]
+    return [(65415, dict(activity_id=_MAIN, skill_list=page['skill_list'],
+                         stronghold_manual=page['stronghold_manual'],
+                         exp_list=page['exp_list'], reward_id=page['reward_id']))]
 
 
 def _progress(user: dict, levels: dict) -> dict[int, dict]:
@@ -101,13 +110,23 @@ def _progress(user: dict, levels: dict) -> dict[int, dict]:
 
 def stronghold_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
     """升级仅消耗可用技能点, 批量领奖按每档所属职业独立核验."""
-    if request['activity_id'] != _MAIN or not _open(build_available_activities()):
+    if not _open(build_available_activities()) or command != 65410 and request.get('activity_id') != _MAIN:
         raise ValueError('据点未开放')
     page, learned, used = _state(user)
     levels, skills, rewards = stronghold_catalog()
     progress = _progress(user, levels)
     result, pushes = {'result': 0}, []
-    if command == 65412:
+    if command == 65410:
+        room_id, skill_type = request['room_id'], request['type']
+        if type(room_id) is not int or room_id <= 0 or skill_type not in levels:
+            raise ValueError('据点房间技能类型无效')
+        room_types = page.setdefault('room_skill_types', {})
+        if not isinstance(room_types, dict):
+            raise ValueError('据点房间技能类型存档无效')
+        room_types[str(room_id)] = skill_type
+        pushes.append((65417, dict(room_id=room_id, stronghold_info=[dict(
+            user_id=user['uid'], skill_list=page['skill_list'], skill_type_id=skill_type)])))
+    elif command == 65412:
         key = request['skill_id']
         level = learned.get(key, 0) + 1
         cost = skills.get(key, {}).get(level)

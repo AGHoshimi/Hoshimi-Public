@@ -1,12 +1,14 @@
-"""单人心象梦魇的普通任务领奖, 与多人挑战和排名结算隔离."""
+"""单人心象梦魇的当期挑战、战报评分和普通任务领奖."""
 
 from functools import lru_cache
 import time
 
+from .activity_battle import activity_battle_millis, activity_battle_records, activity_battle_team
 from .activity_data import build_available_activities
 from .battle_rewards import inventory_pushes
 from .gameplay_protocol import read_client_data
 from .item_catalog import give_items
+from .server_clock import business_day
 
 _FIELDS = ('difficulty', 'challenge_state', 'max_extremely_dodge_times', 'shortest_battle_clear_time',
            'max_score', 'least_injure_num', 'least_hit_num')
@@ -14,18 +16,21 @@ _FIELDS = ('difficulty', 'challenge_state', 'max_extremely_dodge_times', 'shorte
 
 @lru_cache(maxsize=1)
 def solo_heart_catalog() -> tuple[dict, dict]:
-    """按开放期次和普通奖励编号索引难度、条件与奖励, 排除排名奖."""
+    """按期次索引难度、计分参数与普通任务, 不生成排名奖."""
     rules = read_client_data("""(function()
         local games=require('SoloHeartDemonCfg')
         local rewards=require('SoloHeartDemonRewardCfg')
         local conditions=require('ConditionCfg')
+        local settings=require('GameSetting')
+        local score={base=settings.solo_heart_demon_basescore.value[1],
+            time=settings.solo_heart_demon_timescore.value,hits=settings.solo_heart_demon_hitscore.value}
         local result={editions={},rewards={}}
         for _,id in ipairs(games.all) do
             local game=games[id]
             local levels={}
             for _,stage in ipairs(game.stage_id) do levels[#levels+1]=stage[1] end
             for _,activity in ipairs(game.activity_id) do
-                result.editions[#result.editions+1]={id=activity,levels=levels,stages=game.stage_id,trials=game.trial_hero}
+                result.editions[#result.editions+1]={id=activity,levels=levels,stages=game.stage_id,trials=game.trial_hero,score=score}
             end
         end
         for _,id in ipairs(rewards.get_id_list_by_reward_type[1]) do
@@ -41,17 +46,31 @@ def solo_heart_catalog() -> tuple[dict, dict]:
 
 
 def _page(user: dict, activities: list[dict]) -> dict | None:
-    """只恢复当前期次的完整成绩, 不给缺失的通关时间填零."""
+    """只读恢复当前期次, 缺档仅在唯一且起止时间明确的排期投影空页."""
+    now = int(time.time())
+    opened = [row for row in activities if row['template'] == 270 and row.get('state', 1) == 1
+              and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)]
+    if not opened:
+        return None
     state = user.get('solo_heart_demon')
+    if 'solo_heart_demon' not in user and len(opened) == 1:
+        row = opened[0]
+        if row.get('start_time', 0) > 0 and 'stop_time' in row:
+            state = dict(open_edition=row['activity_id'], challenge_stage=0, info_list=[], obtained_reward_list=[])
     if not isinstance(state, dict):
         return None
     edition, phase = state.get('open_edition'), state.get('challenge_stage')
     if type(edition) is not int or type(phase) is not int or phase not in (0, 1):
         return None
-    now = int(time.time())
-    if not any(row['activity_id'] == edition and row['template'] == 270 and row.get('state', 1) == 1
-               and row.get('start_time', 0) <= now < row.get('stop_time', now + 1) for row in activities):
+    current = next((row for row in opened if row['activity_id'] == edition), None)
+    if not current:
         return None
+    if current.get('start_time', 0) > 0 and 'stop_time' in current:
+        days = business_day(now) - business_day(current['start_time'])
+        if days >= 14:
+            return None
+        if days >= 7:
+            phase = 1
     games, rewards = solo_heart_catalog()
     history, rows = state.get('obtained_reward_list'), state.get('info_list')
     if (edition not in games or not isinstance(rows, list) or not isinstance(history, list)
@@ -77,45 +96,56 @@ def solo_heart_pushes(user: dict, activities: list[dict]) -> list[tuple]:
 
 
 def check_solo_heart_battle(user: dict, common: dict, stage: int) -> int:
-    """按当前期次定位难度, 开战和结算都校验关卡、倍率及试用角色."""
+    """按本期关卡限制单人出战, 失序难度只允许指定试用修正者."""
     page = _page(user, build_available_activities())
     if not page or page['challenge_stage'] != 0 or common.get('activity_id', 0) not in (0, page['open_edition']):
         raise ValueError('单人心象梦魇不在挑战期')
     if common['dest'] != stage or common.get('battle_times', 0) not in (0, 1):
         raise ValueError('单人心象梦魇关卡或倍率无效')
     game = solo_heart_catalog()[0][page['open_edition']]
-    for member in common['hero_list']:
-        if member['hero_id'] and member['hero_type'] == 2 and member['hero_id'] not in game['trials']:
-            raise ValueError('单人心象梦魇试用角色不属于本期')
+    team = activity_battle_team(common, game['trials'])
     for difficulty, dest in game['stages']:
         if dest == stage:
+            if len(team) != 1 or difficulty == 3 and team[0].kind != 2:
+                raise ValueError('单人心象梦魇出战队伍无效')
+            user.setdefault('solo_heart_demon', page)
             return difficulty
     raise ValueError('单人心象梦魇关卡不属于本期')
 
 
-def complete_solo_heart_battle(user: dict, difficulty: int, result: int, info: dict) -> None:
-    """记录参与、胜利和最短时间, 只有已通关的历史成绩可以沿用."""
+def complete_solo_heart_battle(user: dict, difficulty: int, result: int, info: dict) -> int | None:
+    """累计有效参战的闪避, 胜利按配置计算本地时间和受击分, 最佳局独立留档."""
     if result not in (1, 2):
-        return
-    elapsed = info.get('2')
-    if result == 1 and (type(elapsed) is not int or not 0 < elapsed <= 0xffffffff):
-        raise ValueError('单人心象梦魇缺少有效用时')
-    rows = user['solo_heart_demon']['info_list']
+        return None
+    records = activity_battle_records(info)
+    state = user['solo_heart_demon']
+    rows = state['info_list']
     row = next((r for r in rows if r['difficulty'] == difficulty), None)
     if row is None:
         row = dict.fromkeys(_FIELDS, 0)
         row['difficulty'] = difficulty
         rows.append(row)
+    row['max_extremely_dodge_times'] = min(0xffffffff, row['max_extremely_dodge_times'] + records.get(8, 0))
     if result == 2:
         row['challenge_state'] = max(row['challenge_state'], 1)
-        return
+        return None
+    elapsed = activity_battle_millis(info)
+    hits, damage = records.get(61, info.get('4', 0)), info.get('5', 0)
+    if any(type(value) is not int or not 0 <= value <= 0xffffffff for value in (hits, damage)):
+        raise ValueError('单人心象梦魇受击统计无效')
+    rule = solo_heart_catalog()[0][state['open_edition']]['score']
+    time_rate, time_limit = rule['time']
+    hit_rate, hit_limit = rule['hits']
+    score = rule['base'] + max(0, time_limit - elapsed * time_rate) + max(0, hit_limit - hits * hit_rate)
     seconds = elapsed // 1000
-    if row['challenge_state'] != 2:
-        # 客户端忽略未通关记录中的分数和受击统计, 首胜不能将这些旧值转为有效成绩.
-        row.update(max_score=0, least_injure_num=0, least_hit_num=0)
-    if row['challenge_state'] != 2 or seconds < row['shortest_battle_clear_time']:
-        row['shortest_battle_clear_time'] = seconds
+    first = row['challenge_state'] != 2
+    if first or score > row['max_score']:
+        row.update(max_score=score, best_seconds=seconds, best_hits=hits)
+    for key, value in (('shortest_battle_clear_time', seconds), ('least_injure_num', damage), ('least_hit_num', hits)):
+        if first or value < row[key]:
+            row[key] = value
     row['challenge_state'] = 2
+    return score
 
 
 def _earned(rows: list[dict], tier: dict) -> bool:

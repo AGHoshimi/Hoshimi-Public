@@ -1,4 +1,4 @@
-"""薇儿丹蒂特别挑战的每日日程, 故地重游委托, 演绎行乐与闲暇时刻."""
+"""薇儿丹蒂特别挑战的日程、章节战斗、故地重游委托、演绎行乐与闲暇时刻."""
 
 from functools import lru_cache
 import time
@@ -8,13 +8,14 @@ from .battle_rewards import inventory_pushes, spend_items
 from .gameplay_protocol import read_client_data
 from .item_catalog import give_items
 from .server_clock import business_day
+from .sp_hero_battle import SPBattleState, sp_battle_state
 
-_MAIN, _PUZZLE, _GRILL = 242841, 242871, 242861
+_MAIN, _BOSS, _PUZZLE, _GRILL = 242841, 242851, 242871, 242861
 
 
 @lru_cache(maxsize=1)
 def _rules() -> dict:
-    """读取小游戏, 委托费用与时限, 槽位条件及日程积分."""
+    """读取小游戏难度、委托费用与时限、槽位条件及主活动和首领的日程积分."""
     data = read_client_data("""(function()
         local settings=require('GameSetting')
         local function value(key) return settings['activity_hero_challenge_'..key].value[1] end
@@ -47,7 +48,8 @@ def _rules() -> dict:
         local plans=require('ActivityHeroChallengeScheduleCfg')
         for _,id in ipairs(plans.all) do
             local row=plans[id]
-            if row.activity_id==242841 and (row.server_type==6 or row.server_type==7 or row.server_type==8) then
+            if row.server_type>=1 and row.server_type<=8 and
+                row.activity_id==(row.server_type==5 and 242851 or 242841) then
                 table.insert(data.plans,{id=id,kind=row.server_type,score=row.score})
             end
         end
@@ -68,7 +70,7 @@ def _rules() -> dict:
                     assert(coin[1]==53100 and (not ticket[1] or ticket[1]==54057))
                     table.insert(grades,{coin[2],ticket[2] or 0})
                 end
-                table.insert(data.grills,{id=id,grades=grades})
+                table.insert(data.grills,{id=id,grades=grades,difficulty=row.difficult})
             end
         end
         return data
@@ -79,14 +81,75 @@ def _rules() -> dict:
 
 
 def _opened(activities: list, now: int) -> set:
-    """委托依赖主活动, 两类小游戏另需各自关联的子活动同时开放."""
-    rows = {row['activity_id']: row for row in activities if row['activity_id'] in (_MAIN, _PUZZLE, _GRILL)
+    """主活动提供剧情、训练和委托, 首领和小游戏另需关联的子活动开放."""
+    rows = {row['activity_id']: row for row in activities if row['activity_id'] in (_MAIN, _BOSS, _PUZZLE, _GRILL)
             and row['state'] == 1 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)}
     parent = rows.get(_MAIN)
     if not parent or parent['template'] != 284:
         return set()
-    return {8} | {kind for kind, child, template in ((6, _PUZZLE, 287), (7, _GRILL, 286))
-                  if child in parent.get('sub_activity_id_list', ()) and rows.get(child, {}).get('template') == template}
+    children = ((5, _BOSS, 285), (6, _PUZZLE, 287), (7, _GRILL, 286))
+    return {1, 2, 3, 4, 8} | {kind for kind, child, template in children
+                              if child in parent.get('sub_activity_id_list', ())
+                              and rows.get(child, {}).get('template') == template}
+
+
+def sp_task_activities(activities: list, now: int) -> set[int]:
+    """任务展示、累计和领奖均要求主活动有效, 两组子任务另查模板、归属和时间窗."""
+    rows = {row['activity_id']: row for row in activities if row['activity_id'] in (_MAIN, 240045, 240046)
+            and row['state'] == 1 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)}
+    parent = rows.get(_MAIN)
+    if not parent or parent['template'] != 284:
+        return set()
+    return {_MAIN} | {child for child in (240045, 240046) if child in parent.get('sub_activity_id_list', ())
+                      and rows.get(child, {}).get('template') == 4}
+
+
+def _claimed_wreaths(saved: dict) -> int:
+    """只按四项已交付奖励给旧档补进度下限, 不因花环已被使用而回退."""
+    return sum(isinstance(row, dict) and row.get('complete_flag') == 1
+               for row in (saved.get(str(task)) for task in range(202801, 202805)))
+
+
+def _update_tasks(user: dict, state: dict, entrust: dict, combat: SPBattleState | None = None,
+                  *, jobs: int = 0, grill: bool = False) -> bool:
+    """按已校验的累计战绩和本次成功结算推进任务, 不把派遣、取消或退款算作完成."""
+    from .gameplay_data import client_catalog
+    from .task_progress import advance_activity_task
+    now = int(time.time())
+    active = sp_task_activities(build_available_activities(), now)
+    saved = user.get('tasks', {})
+    changed = False
+    for task in client_catalog()['tasks']:
+        if task['activity_id'] not in active:
+            continue
+        entry = saved.get(str(task['id']), {})
+        if entry.get('complete_flag') or 0 < entry.get('expired_timestamp', 0) <= now:
+            continue
+        condition, params = task['condition'], task['additional_parameter']
+        if condition == 302 and params == [53100]:
+            value = entrust['earned']
+        elif condition == 302 and params == [53101]:
+            value = _claimed_wreaths(saved)
+        elif condition == 160001 and jobs:
+            value = entry.get('progress', 0) + jobs
+        elif condition in (160006, 160008) and grill:
+            value = entry.get('progress', 0) + 1
+        elif condition == 160004:
+            value = int(len(state['cleared']) == len(_rules()['puzzles']))
+        elif combat and condition == 160002:
+            value = combat.training.get(params[0], {}).get('value', 0)
+        elif combat and condition == 160007:
+            value = int(any(row['value'] >= params[0] for row in combat.training.values()))
+        elif combat and condition == 160003:
+            value = int(any(row['stage_id'] == params[0] and row['score'] >= params[1]
+                            for row in combat.boss['score_info_list']))
+        else:
+            continue
+        if value > 0:
+            changed |= advance_activity_task(saved, task['id'], min(value, task['need']))
+    if changed:
+        user['tasks'] = saved
+    return changed
 
 
 def _state(user: dict, day: int) -> tuple[dict, bool]:
@@ -255,8 +318,20 @@ def _entrust_request(state: dict, command: int, request: dict, now: int, respons
     return costs, items
 
 
+def _battle_pages(user: dict, state: dict, entrust: dict, combat: SPBattleState, training: bool = False) -> list:
+    """先同步战绩任务, 首领状态先于整页缓存, 随后恢复刚完成的日程."""
+    progress = combat.save(user)
+    _update_tasks(user, state, entrust, combat)
+    page = dict(activity_id=_MAIN, begin_entrust_list=entrust['jobs'], entrust_id_list=entrust['choices'],
+                entrust_refresh_times=entrust['refresh'], **progress)
+    pushes = [_history(entrust), (83020, combat.boss), (83016, page), _schedule_page(state)]
+    if training:
+        pushes.append((83015, dict(activity_id=_MAIN, train_list=progress['train_list'])))
+    return pushes
+
+
 def sp_challenge_pushes(user: dict, activities: list, daily: bool = False) -> list:
-    """登录和跨日按业务日恢复委托队列, 累计条件, 日程及小游戏记录."""
+    """登录和跨日恢复章节、训练、首领、委托、日程及小游戏, 只重置每日记录."""
     now = int(time.time())
     opened = _opened(activities, now)
     if not opened:
@@ -266,13 +341,11 @@ def sp_challenge_pushes(user: dict, activities: list, daily: bool = False) -> li
         return []
     try:
         entrust = _entrust_state(user, state['day'], now)
+        combat = sp_battle_state(user, state['day'], 5 in opened)
     except ValueError:
         return []
     _advance(entrust, now)
-    pushes = [_history(entrust),
-              (83016, dict(activity_id=_MAIN, begin_entrust_list=entrust['jobs'], entrust_id_list=entrust['choices'],
-                           entrust_refresh_times=entrust['refresh'], passed_chapter_level_list=[], train_list=[],
-                           challenge_times=0)), _schedule_page(state)]
+    pushes = _battle_pages(user, state, entrust, combat)
     if 6 in opened and not daily:
         pushes.append((83021, dict(stage_completed_list=state['cleared'])))
     if 7 in opened:
@@ -280,20 +353,27 @@ def sp_challenge_pushes(user: dict, activities: list, daily: bool = False) -> li
     return pushes
 
 
-def _set_schedule(state: dict, rows: list, opened: set) -> None:
-    """接受未完成格子的完整替换,已完成的格子和首通容量由服务端保留."""
+def _set_schedule(state: dict, rows: list, opened: set, combat: SPBattleState) -> None:
+    """替换未完成格, 核验剧情解锁、周末首领及两类一次性关卡的剩余容量."""
     rules = _rules()
     slots = {row['index']: row for row in state['schedule'] if row['is_finish']}
     remaining = len(rules['puzzles']) - len(state['cleared'])
+    story = combat.story_left()
     for row in rows:
         index, plan = row['index'], rules['plans'].get(row['schedule_id'])
         if (not plan or plan['kind'] not in opened or row['is_finish']
                 or not 1 <= index <= rules['slots'] or index in slots):
             raise ValueError('日程选择无效')
-        if plan['kind'] == 6:
+        if plan['kind'] == 1:
+            story -= 1
+        elif 2 <= plan['kind'] <= 5 and combat.story_left():
+            raise ValueError('日程尚未解锁')
+        elif plan['kind'] == 5 and not combat.boss['is_start']:
+            raise ValueError('首领日程未开放')
+        elif plan['kind'] == 6:
             remaining -= 1
         slots[index] = dict(index=index, schedule_id=plan['id'], is_finish=False)
-    if not rows or len(slots) != rules['slots'] or remaining < 0:
+    if not rows or len(slots) != rules['slots'] or min(remaining, story) < 0:
         raise ValueError('日程未填满或超过剩余关卡数')
     state['schedule'] = [slots[index] for index in sorted(slots)]
 
@@ -307,8 +387,52 @@ def _finish_one(state: dict, kind: int) -> bool:
     return False
 
 
+def _battle_context(user: dict, common: dict, now: int) -> tuple:
+    """找本场可推进的日程, 剧情重玩不占用下一个首通槽位."""
+    opened = _opened(build_available_activities(), now)
+    if not opened:
+        raise ValueError('特别挑战未开放')
+    state, _ = _state(user, business_day(now))
+    combat = sp_battle_state(user, state['day'], 5 in opened)
+    stage = combat.stage(common)
+    kind = stage['kind']
+    slot = 0
+    if kind != 1 or stage['id'] not in combat.story:
+        plans = _rules()['plans']
+        slot = next((row['index'] for row in state['schedule'] if not row['is_finish']
+                     and plans[row['schedule_id']]['kind'] == kind), 0)
+        if kind == 1 and not slot:
+            raise ValueError('没有未完成的剧情日程')
+    return state, combat, stage, slot
+
+
+def prepare_sp_challenge_battle(user: dict, common: dict) -> tuple[int, int]:
+    """开战时绑定业务日及匹配格, 未安排的训练或首领战不冒领日程积分."""
+    state, _, _, slot = _battle_context(user, common, int(time.time()))
+    return state['day'], slot
+
+
+def settle_sp_challenge_battle(user: dict, battle: dict, won: bool, info: dict) -> tuple[list, list]:
+    """只对新胜局推进一次日程和奖励, 纪念品同步计入委托的累计解锁条件."""
+    now = int(time.time())
+    state, combat, stage, slot = _battle_context(user, battle['common'], now)
+    if (battle.get('sp_day') != state['day'] or battle.get('sp_slot') != slot
+            or battle['config']['id'] != stage['id']):
+        raise ValueError('特别挑战已跨日、日程变化或关卡不匹配')
+    if not won:
+        return [], []
+    items = combat.complete(stage, info)
+    if slot:
+        state['schedule'][slot - 1]['is_finish'] = True
+    entrust = _entrust_state(user, state['day'], now)
+    _advance(entrust, now)
+    earned = sum(item['num'] for item in items if item['id'] == 53100)
+    entrust['earned'] = min(2_000_000_000, entrust['earned'] + earned)
+    return items, _battle_pages(user, state, entrust, combat, 2 <= stage['kind'] <= 4)
+
+
 def sp_challenge_request(user: dict, command: int, request: dict) -> tuple:
-    """在账号副本结算日程, 委托及小游戏, 按实际收支同步累计条件及库存."""
+    """按章节进度安排日程, 在账号副本结算委托和小游戏并同步任务与实际收支."""
     now = int(time.time())
     opened = _opened(build_available_activities(), now)
     if not opened or command not in (83022, 83024) and request.get('activity_id') != _MAIN:
@@ -317,7 +441,8 @@ def sp_challenge_request(user: dict, command: int, request: dict) -> tuple:
     state, _ = _state(user, business_day(now))
     response, pushes, items, costs = dict(result=0), [], [], []
     if command == 83003:
-        _set_schedule(state, request.get('schedule_info_list', []), opened)
+        combat = sp_battle_state(user, state['day'], 5 in opened)
+        _set_schedule(state, request.get('schedule_info_list', []), opened, combat)
         return response, pushes
     entrust = _entrust_state(user, state['day'], now)
     if command in (83007, 83009, 83011, 83013, 83018, 83040):
@@ -376,6 +501,11 @@ def sp_challenge_request(user: dict, command: int, request: dict) -> tuple:
             if coins:
                 entrust['earned'] = min(2_000_000_000, entrust['earned'] + coins)
                 pushes.append(_history(entrust))
+    if command in (83005, 83013, 83022, 83024):
+        from .gameplay_data import task_data
+        jobs = len(request['index_list']) if command == 83013 else 0
+        if _update_tasks(user, state, entrust, jobs=jobs, grill=command == 83022):
+            pushes.append((28001, task_data(user)))
     if costs or items:
         pushes.extend(inventory_pushes(user))
     return response, pushes

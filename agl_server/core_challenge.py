@@ -3,6 +3,7 @@
 import time
 from functools import lru_cache
 
+from .activity_battle import activity_battle_records
 from .activity_data import build_available_activities
 from .battle_rewards import grant_rewards, inventory_pushes
 from .gameplay_protocol import read_client_data
@@ -16,10 +17,11 @@ _MODES = ((393, 88, 89013, 89016, 89018, 89022, 89036),
 
 @lru_cache(maxsize=1)
 def _catalog() -> dict:
-    """一次读取十期的关卡, 可领取任务和徽章条件, 排除排名发奖行."""
+    """读取关卡、任务和徽章条件, 将模式一普通关的两组词缀按配置顺序对应到战报 101 至 104."""
     rows = read_client_data("""(function()
     local activities=require('ActivityCfg')
     local pool=require('ActivityAffixPoolCfg')
+    local affixTypes=require('AffixTypeCfg')
     local rewards=require('CoreVerificationClRewardCfg')
     local badges=require('CoreVerificationClBadgeCfg')
     local conditions=require('ConditionCfg')
@@ -44,8 +46,12 @@ def _catalog() -> dict:
                     if mode==1 then
                         stage.affixes={}
                         for kind,group in ipairs({row.stage_buff,row.stage_debuff}) do
-                            for _,pair in ipairs(group) do
-                                table.insert(stage.affixes,{id=pair[1],kind=kind,cost=0,rate=pair[2]})
+                            for index,pair in ipairs(group) do
+                                local affix=pool[pair[1]].affix
+                                local record=0
+                                if not stage.challenge and index<=2 then record=100+(kind-1)*2+index end
+                                table.insert(stage.affixes,{id=pair[1],kind=kind,cost=0,rate=pair[2],
+                                    record=record,limit=affixTypes[affix[1]].max_level})
                             end
                         end
                     elseif mode==2 and stage.challenge then
@@ -121,10 +127,35 @@ def _cleared(state: dict, stage: int) -> bool:
 
 
 def _affixes(cfg: dict, state: dict) -> dict:
-    """第一模式按通关解锁词缀, 第二模式使用本期挑战池."""
-    return {a['id']: a for stage in cfg['stages']
-            if (cfg['mode'] == 1 and not stage['challenge'] and _cleared(state, stage['id'])
-                or cfg['mode'] == 2 and stage['challenge']) for a in stage['affixes']}
+    """第一模式从本轮普通关恢复已解锁等级, 旧档默认一级, 第二模式使用本期挑战池."""
+    pool = {}
+    for stage in cfg['stages']:
+        if cfg['mode'] == 2 and stage['challenge']:
+            pool.update((affix['id'], affix) for affix in stage['affixes'])
+        if cfg['mode'] != 1 or stage['challenge'] or not _cleared(state, stage['id']):
+            continue
+        levels = state['stages'][str(stage['id'])].get('levels', {})
+        for affix in stage['affixes']:
+            level = levels.get(str(affix['id'])) if isinstance(levels, dict) else None
+            if type(level) is not int or level == 50 or not 1 <= level <= affix['limit']:
+                level = 1
+            pool[affix['id']] = dict(affix, level=level)
+    return pool
+
+
+def _battle_levels(stage: dict, info: dict) -> dict[str, int]:
+    """只保存本场普通关战报明确给出的升级, 客户端把 0 和 50 显示为一级."""
+    records = activity_battle_records(info)
+    levels = {}
+    for affix in stage['affixes']:
+        if not affix['record']:
+            continue
+        level = records.get(affix['record'], 1)
+        if level > affix['limit']:
+            raise ValueError('挑战战报词缀等级超出上限')
+        if level > 1 and level != 50:
+            levels[str(affix['id'])] = level
+    return levels
 
 
 def _rate(cfg: dict, state: dict, ids: list) -> int:
@@ -143,7 +174,7 @@ def _total(state: dict) -> int:
 
 
 def _page(cfg: dict, state: dict) -> tuple:
-    """未通关挑战关使用零编号, 普通关只列当前锁队, 任务保留已领标记."""
+    """未通关挑战关使用零编号, 普通关只列本轮锁队与词缀等级, 任务保留已领标记."""
     mode = cfg['mode']
     page = dict(first_enter=not state['read'], common_stage=[], finish_assignment_list=[
         dict(assignment_id=t['id'], state=2 if t['id'] in state['claimed'] else int(t['id'] in state['available']))
@@ -167,7 +198,8 @@ def _page(cfg: dict, state: dict) -> tuple:
                             recently_normal_value=row['score'], reset_normal_value=row['previous'])
             page['common_stage'].append(item)
     if mode == 1:
-        page['buff_list'] = [dict(buff_id=i, level=1, type=a['kind']) for i, a in _affixes(cfg, state).items()]
+        page['buff_list'] = [dict(buff_id=key, level=affix['level'], type=affix['kind'])
+                             for key, affix in _affixes(cfg, state).items()]
     if mode == 3:
         page.update(cur_point=_total(state), max_point=state['max_point'])
     return _MODES[mode-1][2], page
@@ -192,7 +224,7 @@ def _edition(activity: int, kind: int = 0) -> tuple:
 
 
 def core_challenge_request(user: dict, cmd: int, req: dict) -> tuple:
-    """在账号副本上处理选词缀, 提示, 重置或整批领奖, 编码和写盘由分发器完成."""
+    """按本轮已解锁等级校验词缀, 重置对应关卡时一并清除等级, 领奖由分发器统一提交."""
     edition = _edition(req['activity_id'])
     cfg, state = edition[0], _state(user, edition)
     mode = cfg['mode']
@@ -220,6 +252,7 @@ def core_challenge_request(user: dict, cmd: int, req: dict) -> tuple:
         for stage, row in state['stages'].items():
             if not target or int(stage) == target:
                 row.update(heroes=[], previous=row['score'], score=0)
+                row.pop('levels', None)
         state['selected'] = []
         state['serial'] += 1
         before = [_page(cfg, state)]
@@ -227,8 +260,10 @@ def core_challenge_request(user: dict, cmd: int, req: dict) -> tuple:
         ids = req['buff_list']
         if mode == 1:
             pool = _affixes(cfg, state)
-            if any(r['level'] != 1 or pool.get(r['buff_id'], {}).get('kind') != r['type'] for r in ids):
-                raise ValueError('挑战词缀类型或等级无效')
+            for entry in ids:
+                affix = pool.get(entry['buff_id'])
+                if not affix or entry['level'] != affix['level'] or entry['type'] != affix['kind']:
+                    raise ValueError('挑战词缀类型或等级无效')
             ids = [r['buff_id'] for r in ids]
         _rate(cfg, state, ids)
         state['selected'] = ids
@@ -292,7 +327,7 @@ def _achieved(rule: dict, stage: int, score: int, total: int, selected: list) ->
 
 
 def finish_core_challenge(user: dict, battle: dict, context: tuple) -> None:
-    """核对原生战报和锁队快照, 仅胜利记录成绩, 任务资格与首次获章时间."""
+    """胜利后记录锁队和普通关词缀等级, 挑战分只取开战倍率, 本轮总分用于任务和徽章."""
     cfg, state = context
     snapshot, report = battle['core_challenge'], battle['reported']
     info = report['info']
@@ -306,10 +341,15 @@ def finish_core_challenge(user: dict, battle: dict, context: tuple) -> None:
     stage, seconds = battle['common']['dest'], info['2'] // 1000
     score = _score(cfg['mode'], snapshot['challenge'], seconds, snapshot['rate'])
     old = state['stages'].get(str(stage), {})
-    state['stages'][str(stage)] = dict(heroes=snapshot['heroes'], score=score,
-        previous=old.get('score') or old.get('previous', 0), best=max(old.get('best', 0), score),
-        seconds=min(old.get('seconds', seconds), seconds))
+    completed = dict(heroes=snapshot['heroes'], score=score, previous=old.get('score') or old.get('previous', 0),
+                     best=max(old.get('best', 0), score), seconds=min(old.get('seconds', seconds), seconds))
+    if cfg['mode'] == 1 and not snapshot['challenge']:
+        rule = next(row for row in cfg['stages'] if row['id'] == stage)
+        if levels := _battle_levels(rule, info):
+            completed['levels'] = levels
+    state['stages'][str(stage)] = completed
     total = _total(state)
+    snapshot['total'] = total
     state['max_point'] = max(state['max_point'], total)
     for task in cfg['tasks']:
         if task['id'] not in state['available'] and _achieved(task, stage, score, total, snapshot['selected']):

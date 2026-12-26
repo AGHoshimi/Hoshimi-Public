@@ -6,17 +6,20 @@ import time
 from .activity_data import build_available_activities
 from .gameplay_protocol import read_client_data
 
+_METRICS = ('min_lose_point', 'min_use_gold', 'min_use_seconds')
+
 
 @lru_cache(maxsize=1)
 def _catalog() -> dict:
-    """读取主活动, 章节前置, 队伍费用和技能槽位."""
+    """读取主活动, 统计图上限, 章节前置, 队伍费用和技能槽位."""
     cfg = read_client_data("""(function()
     local chapters=require('ActivityReforgeChapterCfg')
     local levels=require('ActivityReforgeLevelCfg')
     local teams=require('ActivityReforgeTeamCfg')
     local skills=require('ActivityReforgeSkillCfg')
     local settings=require('ActivityReforgeGameSettingCfg')
-    local result={parent=settings[settings.all[1]].activity_id,chapters={},levels={},teams={},skills={}}
+    local main=settings[settings.all[1]]
+    local result={parent=main.activity_id,bars=main.bar_num_max,chapters={},levels={},teams={},skills={}}
     for _,id in ipairs(chapters.all) do
         local c=chapters[id]
         table.insert(result.chapters,{id=id,front=c.front_chapter_activity_id,levels=c.level_list,
@@ -145,6 +148,45 @@ def _skill(command: int, key: int, info: dict, level: dict, unlocked: list) -> N
             passive.remove(key)
 
 
+def _best_metrics(account: dict, stage: int) -> tuple | None:
+    """每个本机账号只统计一份有效的整关历史, 不按挑战次数加权."""
+    state = account.get('reforge')
+    if not isinstance(state, dict) or not isinstance(state.get('finished'), list):
+        return None
+    for row in state['finished']:
+        if (not isinstance(row, dict) or type(row.get('stage_id')) is not int or row['stage_id'] != stage
+                or type(row.get('times')) is not int or row['times'] <= 0):
+            continue
+        metrics = tuple(row.get(field) for field in _METRICS)
+        if all(type(value) is int and 0 <= value <= 0xffffffff for value in metrics):
+            return metrics
+    return None
+
+
+def reforge_statistics(user: dict, request: dict) -> dict:
+    """已通关者可查看本机分布, 各指标等宽分组, 零值归入首组."""
+    from .resident_hodur_rank import rank_accounts
+    chapter, stage = request['chapter_id'], request['stage_id']
+    _, chapters = _progress(user, build_available_activities())
+    if (not chapters.get(chapter, {}).get('is_unlock') or stage not in _catalog()['chapters'][chapter]['levels']
+            or _best_metrics(user, stage) is None):
+        raise ValueError('危机预演关卡未开放或未通关')
+    bars = _catalog()['bars']
+    if not 1 <= bars <= 0xffffffff:
+        raise ValueError('危机预演统计配置无效')
+    samples = [metrics for account in rank_accounts(user, False) if (metrics := _best_metrics(account, stage))]
+    groups = []
+    for metric, values in enumerate(zip(*samples), 1):
+        step = max(1, (max(values) + bars - 1) // bars)
+        counts = {}
+        for value in values:
+            index = max(1, (value + step - 1) // step)
+            counts[index] = counts.get(index, 0) + 1
+        groups.append({'id': metric, 'step': step, 'range_value_list': [
+            {'index': index, 'value': counts[index]} for index in sorted(counts)]})
+    return {'result': 0, 'all_player_stage_info': groups}
+
+
 def reforge_request(user: dict, command: int, req: dict) -> tuple:
     """先校验开放期和当前局归属, 成功变更在回调前推送整页, 资金只在本局使用."""
     page, chapters = _progress(user, build_available_activities())
@@ -168,7 +210,9 @@ def reforge_request(user: dict, command: int, req: dict) -> tuple:
         del state['current']
         return {'result': 0}, [], []
     if command == 84022:
-        if any(not row['is_pass'] for row in info['wave_list']):
+        if ([row['wave_id'] for row in info['wave_list']] != level['waves']
+                or any(row['is_pass'] != 1 or not isinstance(row.get('wave_battle_end_info'), dict)
+                       for row in info['wave_list'])):
             raise ValueError('危机预演仍有波次未完成')
         finished = state.setdefault('finished', [])
         previous = next((row for row in finished if row['stage_id'] == stage), None)
@@ -180,7 +224,9 @@ def reforge_request(user: dict, command: int, req: dict) -> tuple:
                       min_use_seconds=sum((row.get('wave_battle_end_info') or {}).get('use_seconds', 0)
                                           for row in info['wave_list']))
         if previous:
-            previous.update(result)
+            previous['times'] = result['times']
+            for field in _METRICS:
+                previous[field] = min(previous.get(field, result[field]), result[field])
         else:
             finished.append(result)
         del state['current']
