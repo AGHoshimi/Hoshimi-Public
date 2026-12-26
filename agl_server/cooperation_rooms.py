@@ -12,8 +12,8 @@ from .gameplay_protocol import encode_message, read_client_data
 from .local_social import public_profile
 from .user_storage import get_user_manager
 
-COOPERATION_COMMANDS = {37010, 37012, 37016, 37018, 37020, 37022, 37024, 37026, 37028,
-                        37030, 37036, 37038, 37110, 37112, 37120}
+COOPERATION_COMMANDS = {37010, 37012, 37014, 37016, 37018, 37020, 37022, 37024, 37026, 37028,
+                        37030, 37034, 37036, 37038, 37110, 37112, 37120}
 _DEMO = {'dest': 106, 'type': 1001, 'activity_id': 0}
 _PUBLIC = 1
 _CAPACITY = 3
@@ -33,6 +33,7 @@ class Player:
     battle: dict
     ready: bool = False
     invitations: dict[int, Invitation] = field(default_factory=dict)
+    likes: tuple[int, ...] = ()
 
 
 @dataclass
@@ -44,12 +45,13 @@ class Room:
     players: dict[int, Player]
 
     def snapshot(self, full: bool) -> tuple[int, bytes]:
-        """成员或角色变化发送完整阵容，准备和房主变化只发房间字段。"""
+        """成员或角色变化发送完整阵容, 准备, 点赞和房主变化只发房间字段."""
         info = dict(_DEMO, room_id=self.number, available=self.available, player_list=[])
         if not full:
             del info['activity_id']
         for uid, player in self.players.items():
             state = {'is_master': int(uid == self.master), 'is_ready': int(player.ready or uid == self.master)}
+            state['be_liked_uids'] = list(player.likes)
             row = {'player_id': uid, 'player_room_info': state}
             if full:
                 row['player_battle_info'] = player.battle
@@ -173,9 +175,12 @@ def _publish(room: Room, *, full: bool, entering: tuple = (), leaving: Player | 
 
 
 def _leave(room: Room, uid: int, kicked: bool = False) -> list:
-    """房主退出时由最早加入的剩余成员接任，最后一人退出时销毁房间。"""
+    """离开时撤销本人的点赞, 房主由最早加入的剩余成员接任."""
     players = room.players.copy()
     leaving = players.pop(uid)
+    for other, player in players.items():
+        if uid in player.likes:
+            players[other] = replace(player, likes=tuple(v for v in player.likes if v != uid))
     master = next(iter(players), 0) if room.master == uid else room.master
     return _publish(replace(room, players=players, master=master), full=True, leaving=leaving, kicked=kicked)
 
@@ -292,11 +297,19 @@ def _chat(room: Room, user: dict, request: dict) -> tuple[int, list]:
 
 
 def _change_room(room: Room, uid: int, cmd: int, request: dict) -> tuple[int, list]:
-    """限制房主操作，准备状态下先取消准备才能重新选角。"""
+    """限制房主操作, 就绪和点赞由当前连接更新, 试玩房没有可分配的战斗服."""
     player = room.players[uid]
-    if cmd in (37020, 37022, 37028) and uid != room.master:
+    if cmd in (37014, 37020, 37022, 37028) and uid != room.master:
         return 6112, []
-    if cmd in (37020, 37022):
+    if cmd == 37014:
+        if len(room.players) < _CAPACITY:
+            return 6124, []
+        if any(not peer.ready for other, peer in room.players.items() if other != uid):
+            return 6115, []
+        if len({peer.hero for peer in room.players.values()}) != len(room.players):
+            return 6121, []
+        return 6105, []
+    if cmd in (37020, 37022, 37034):
         target = request['uid']
         if target == uid:
             return 6114, []
@@ -304,6 +317,12 @@ def _change_room(room: Room, uid: int, cmd: int, request: dict) -> tuple[int, li
             return 6116, []
         if cmd == 37020:
             return 0, _leave(room, target, kicked=True)
+        if cmd == 37034:
+            peer = room.players[target]
+            if uid in peer.likes:
+                return 0, []
+            members = room.players | {target: replace(peer, likes=(*peer.likes, uid))}
+            return 0, _publish(replace(room, players=members), full=False)
         members = room.players | {target: replace(room.players[target], ready=False)}
         return 0, _publish(replace(room, master=target, players=members), full=False)
     if cmd == 37028:
@@ -317,6 +336,7 @@ def _change_room(room: Room, uid: int, cmd: int, request: dict) -> tuple[int, li
         if not selected:
             return 6103, []
         selected.invitations = player.invitations
+        selected.likes = player.likes
     else:
         if uid == room.master:
             return 6113, []

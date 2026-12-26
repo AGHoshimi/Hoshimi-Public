@@ -64,15 +64,18 @@ def rank_accounts(user: dict, classic: bool):
 
 
 def hodur_rank_request(user: dict, command: int, request: dict) -> dict:
-    """共享本地榜的排序、本人排名与分页版本，经典棋盘另由 89208 查询。"""
+    """共享本地榜的排序, 本人排名与分页版本. 单人公会只投影本人战绩."""
     activity = request['activity_id']
+    if command == 33302 and (activity not in RESIDENT_RANK_ACTIVITIES or request['children_id']):
+        return dict(result=5)
     if activity not in RESIDENT_RANK_ACTIVITIES:
         raise ValueError('常驻排行榜活动编号不匹配')
     if command == 69004 and (request['children_id'] != 0 or not 1 <= request['start'] <= request['stop'] <= 300):
         raise ValueError('常驻排行榜分页无效')
     classic = activity == CLASSIC_RANK_ACTIVITY
     rows = []
-    for account in rank_accounts(user, classic):
+    accounts = (user,) if command == 33302 else rank_accounts(user, classic)
+    for account in accounts:
         if classic:
             record = classic_best_record(account)
             if not record:
@@ -96,6 +99,8 @@ def hodur_rank_request(user: dict, command: int, request: dict) -> dict:
     rows.sort(key=lambda r: (-r['score'], r['user_id']))
     for rank, row in enumerate(rows, 1):
         row['rank'] = rank
+    if command == 33302:
+        return dict(result=0, rank_list=rows)
     own = next((r for r in rows if r['user_id'] == user['uid']),
         {'user_id': user['uid'], 'score': 0, 'difficulty': 0, 'rank': 0, 'nick': user.get('nick', user['account']),
          'portrait': public_profile(user)['icon'] if classic else user.get('icon', 1084),

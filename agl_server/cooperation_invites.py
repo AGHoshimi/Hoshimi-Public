@@ -52,6 +52,40 @@ def _invite_friends(user: dict, online: set[int]) -> list[dict]:
     return rows
 
 
+def recent_cooperation_players(user: dict) -> dict:
+    """按本地协作记录顺序返回可见玩家的公开名片, 保留原协作时间, 不创建账号."""
+    history = user.get('cooperation_recent', [])
+    if not isinstance(history, list):
+        raise ValueError('近期协作记录无效')
+    players = []
+    if not history:
+        return {'result': 0, 'player_list': players}
+    manager = get_user_manager()
+    with manager._lock:
+        book = friend_book()
+        blocked = friend_lists(book, user)['blacklist']
+        for entry in history:
+            if not isinstance(entry, dict):
+                raise ValueError('近期协作记录无效')
+            uid, stamp = entry.get('uid'), entry.get('timestamp')
+            if (type(uid) is not int or not 0 < uid < 2**63
+                    or type(stamp) is not int or not 0 < stamp < 2**32):
+                raise ValueError('近期协作记录无效')
+            if uid == user['uid'] or uid in blocked:
+                continue
+            target = manager.read_social_user(uid)
+            if not target or user['uid'] in friend_lists(book, target)['blacklist']:
+                continue
+            profile = public_profile(target)
+            level = target.get('level', 1)
+            if (not isinstance(profile['nick'], str) or type(level) is not int or not 0 < level < 2**32
+                    or any(type(profile[key]) is not int or not 0 <= profile[key] < 2**32
+                           for key in ('icon', 'icon_frame'))):
+                raise ValueError('近期协作玩家名片无效')
+            players.append(dict(uid=uid, timestamp=stamp, level=level, user_base_info=profile))
+    return {'result': 0, 'player_list': players}
+
+
 def invite_candidates(user: dict, kinds: list[int], online: set[int]) -> dict:
     """按请求顺序返回各来源，工会关闭且无协作记录时对应分组为空。"""
     if not kinds or any(kind not in _TYPES for kind in kinds):

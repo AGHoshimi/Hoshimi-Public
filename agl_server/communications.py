@@ -52,22 +52,24 @@ def attachments(mail):
 
 
 def mail_list(user):
-    """返回当前普通邮件列表，标志 1 分别表示未读、未领。"""
+    """返回普通邮件的星标和模板字段, 兼容没有这些字段的本地邮件."""
     rows = [{'id': m['id'], 'date': m['date'], 'title': m['title'], 'attach_flag': (2 if m['claimed'] else 1) if m['rewards'] else 0,
              'read_flag': 2 if m['read'] else 1, 'attachment_list': attachments(m), 'timeout_timestamp': m['expires'],
-             'star_state': 0, 'mail_template_id': 0, 'title_format': [], 'i18n_info': []}
+             'star_state': m.get('star_state') or 0, 'mail_template_id': m.get('mail_template_id') or 0,
+             'title_format': m.get('title_format') or [], 'i18n_info': m.get('i18n_info') or []}
             for m in active_mails(user) if not m.get('collected')]
     return {'mail_list': rows, 'total_num': len(rows)}
 
 
 def collect_info(mail):
-    """编码收藏邮件列表所需的标题与日期。"""
+    """编码收藏邮件的标题, 模板和日期."""
     return {'id': mail['id'], 'collect_date': mail['collected'], 'title': mail['title'],
-            'mail_template_id': 0, 'title_format': [], 'i18n_info': [], 'mail_timestamp': mail['date']}
+            'mail_template_id': mail.get('mail_template_id') or 0, 'title_format': mail.get('title_format') or [],
+            'i18n_info': mail.get('i18n_info') or [], 'mail_timestamp': mail['date']}
 
 
 def mail_request(user, command, request):
-    """处理列表、阅读、附件领取、删除和收藏；拒绝丢失未领取的附件。"""
+    """处理邮件列表, 模板详情和附件操作, 拒绝丢失未领取的附件."""
     if command == 30002:
         return mail_list(user)
     if command == 30020:
@@ -82,7 +84,9 @@ def mail_request(user, command, request):
         mail['read'] = True
         return {'result': 0, 'detail_info': {'id': mail_id, 'sender': mail['sender'],
             'content_list': [{'content_type': 2, 'text': mail['content']}], 'attachment_list': attachments(mail),
-            'mail_template_id': 0, 'sender_format': [], 'content_format': [], 'i18n_info': [], 'link_param': []}}
+            'mail_template_id': mail.get('mail_template_id') or 0, 'sender_format': mail.get('sender_format') or [],
+            'content_format': mail.get('content_format') or [], 'i18n_info': mail.get('i18n_info') or [],
+            'link_param': mail.get('link_param') or []}}
     if command == 30004:
         targets = [m for m in rows if (mail_id == 0 or m['id'] == mail_id) and m['rewards'] and not m['claimed']]
         if not targets:

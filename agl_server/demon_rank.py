@@ -5,15 +5,12 @@ from .mult_heart_demon import current_edition
 
 
 def demon_rank_request(user: dict, command: int, request: dict) -> dict:
-    """查询本地已完成挑战的最高分、分页和本人名次。"""
+    """只读本机账号的当期最高分和本人名次, 不触发其他账号的周期刷新."""
     if request['rank_id'] != 7:
         raise ValueError('当前仅实现古远虚影本地排名')
-    from .user_storage import get_user_manager
-    manager = get_user_manager()
-    users = [manager.get_user_by_uid(int(uid)) for uid in manager.get_meta().get('accounts', {}).values()]
-    users = [u for u in users if u and u['uid'] != user['uid']] + [user]
+    from .resident_hodur_rank import rank_accounts
     rows = []
-    for account in users:
+    for account in rank_accounts(user, False):
         state = account.get('mult_heart_demon', {})
         if state.get('activity_id') != current_edition():
             continue
