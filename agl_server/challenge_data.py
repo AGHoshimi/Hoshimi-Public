@@ -11,7 +11,7 @@ from .equip_exploration import exploration_pushes
 from .battle_progress import progress, tower_progress
 from .battle_rewards import spend_items, grant_rewards
 from .server_clock import business_day
-from .activity_periods import period_settings, period_window
+from .activity_periods import mythic_period, period_settings, period_window
 from .mythic_advance import (mythic_affix_pack, mythic_final_push, mythic_final_stage_list,
                              mythic_final_teams, mythic_has_new_difficulty, mythic_normal_push,
                              mythic_open_difficulties, mythic_period_state)
@@ -567,10 +567,10 @@ def mythic_partition_stage(partition: int) -> int:
 
 
 def mythic_pushes(user: dict) -> list[tuple]:
-    """生成黑区的五条页面推送，查询和切档无需初始化其他挑战。"""
+    """用同一黑区期次和截止时间生成普通及终末页的五条推送."""
     c = challenge_catalog()
-    now = int(time.time())
-    cycle = mythic_period_state(user, now)
+    cycle, end = mythic_period()
+    mythic_period_state(user, cycle=cycle)
     page = int(user.get('mythic_page_difficulty', user.get('mythic_difficulty', 1)))
     try:
         final_id = int(user.get('mythic_final_difficulty', 1))
@@ -603,7 +603,7 @@ def mythic_pushes(user: dict) -> list[tuple]:
     unlocked_mythic = mythic_open_difficulties(user, final=False)
     unlocked_final = mythic_open_difficulties(user, final=True)
     return [
-        (44007, {'difficulty_list': difficulties, **mythic_affix_pack(cycle, now)}),
+        (44007, {'difficulty_list': difficulties, **mythic_affix_pack(cycle, next_refresh=end)}),
         (44009, mythic_normal_push(user, page)),
         (44019, {'open_difficulty_list': unlocked_mythic, 'difficulty': page,
                  'is_new_difficulty': mythic_has_new_difficulty(user, unlocked_mythic, final=False)}),

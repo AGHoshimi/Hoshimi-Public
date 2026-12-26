@@ -1,11 +1,12 @@
 """黑区净化的期次词缀、普通层推送与终末层队伍。
 
-黑区按周一/周四 05:00 刷新，8 组主属性词缀按 8 期循环，副 buff 按 4 期
-循环。轮换沿用贡献者的候选规则；首次升级保留旧成绩，后续按明确期次重置。
+默认在周一和周四 05:00 刷新, GM 可改为固定小时周期. 主属性按 8 期循环,
+副 buff 按 4 期循环. 首次升级保留旧成绩, 后续按明确期次重置.
 """
 
 import time
 
+from .activity_periods import mythic_period
 from .server_clock import business_day
 
 
@@ -127,17 +128,16 @@ def _clear_mythic_period_progress(user: dict) -> None:
         battle['period_expired'] = True
 
 
-def mythic_period_state(user: dict, now: int | None = None) -> int:
-    """首次升级保留旧成绩，此后跨期清理；关卡编号不能用于推断旧档期次。"""
-    cycle = mythic_cycle(now)
+def mythic_period_state(user: dict, now: int | None = None, *, cycle: int | None = None) -> int:
+    """按读档或页面使用的同一期次清理进度, 首次绑定保留旧成绩."""
+    if cycle is None:
+        cycle, _ = mythic_period(now=now)
     saved = user.get('mythic_cycle')
     if saved is None:
-        user['mythic_cycle'] = cycle
         user.setdefault('mythic_page_difficulty', int(user.get('mythic_difficulty', 1)))
-        return cycle
-    if int(saved) != cycle:
-        user['mythic_cycle'] = cycle
+    elif int(saved) != cycle:
         _clear_mythic_period_progress(user)
+    user['mythic_cycle'] = cycle
     return cycle
 
 
@@ -206,6 +206,26 @@ def select_mythic_difficulty(user: dict, requested: int) -> None:
         user['mythic_selection_serial'] = user.get('mythic_selection_serial', 0) + 1
 
 
+def mythic_final_formation(team: list) -> dict:
+    """按实际出战顺序冻结自有队员、队长同调与完整神格路线, 不从结算后的配装反推."""
+    from .hero_training_data import training_catalog
+    if not team or any(member['hero_type'] != 1 for member in team):
+        return {}
+    heroes = [member['hero_base_info']['id'] for member in team]
+    if len(set(heroes)) != len(heroes):
+        return {}
+    leader = team[0]['hero_base_info']
+    suit = 0
+    selected = leader.get('using_astrolabe', [])
+    nodes = set(selected)
+    if len(selected) == len(nodes) == 3 and nodes.issubset(leader.get('unlock_astrolabe', [])):
+        catalog = training_catalog()
+        routes = catalog['heroes'].get(str(heroes[0]), {}).get('astrolabe', [])
+        suits = {catalog['HeroAstrolabeCfg'].get(str(node), {}).get('hero_astrolabe_suit_id') for node in nodes}
+        suit = next((index for index, route in enumerate(routes, 1) if suits == {route}), 0)
+    return {'heroes': heroes, 'module': leader.get('weapon_module_level', 0), 'suit': suit}
+
+
 def prepare_mythic_battle(user: dict, common: dict, now: int | None = None) -> dict:
     """先刷新期次，再固定开战期次；普通关卡必须属于当前已选难度。"""
     from .challenge_data import challenge_catalog
@@ -271,21 +291,24 @@ def mythic_final_teams(final: dict, cycle: int | None = None) -> list[list[int]]
     # 20/25/27/30 的配置有 4 组冗余行。官服只在“周四档”换组，周一档沿用同一组：
     # 93(周一)→3028053/54，94(周四)→3028055/56，95(周一)→3028055/56。
     # 期次号奇偶即周一/周四，故按 cycle//2 映射到周序，再加固定偏移对齐到第2组起。
-    cycle = mythic_cycle() if cycle is None else cycle
+    if cycle is None:
+        cycle, _ = mythic_period()
     index = (int(cycle) // 2 + 3) % 4
     if index >= len(groups):
         index = len(groups) - 1
     return [[stage] for stage in groups[index][:team_num]]
 
 
-def mythic_affix_pack(cycle: int, now: int | None = None) -> dict:
-    """生成 44007 的词缀、推荐队伍与下次刷新时间。"""
+def mythic_affix_pack(cycle: int, now: int | None = None, *, next_refresh: int | None = None) -> dict:
+    """生成 44007 的词缀和推荐队伍, 截止时间与本次页面期次一致."""
+    if next_refresh is None:
+        _, next_refresh = mythic_period(now=now)
     variant = mythic_variant(cycle)
     return {'superiority_affix_list': variant['superiority'],
             'inferiority_affix_list': variant['inferiority'],
             'mythic_ultimate_affix_list': variant['ultimate'],
             'recommend_team': variant['recommend'],
-            'next_refresh_timestamp': mythic_next_start(now)}
+            'next_refresh_timestamp': next_refresh}
 
 
 def mythic_final_stage_list(finals: list, cycle: int) -> dict:

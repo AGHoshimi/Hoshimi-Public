@@ -158,6 +158,7 @@
           <button id="unlock" type="button" class="btn-secondary">补齐 Developer 解锁</button>
           <div class="reset-actions">
             <button type="button" class="btn-secondary" data-activity-reset="core">重置迭代校验</button>
+            <button type="button" class="btn-secondary" data-activity-reset="mythic">重置黑区净化</button>
             <div class="activity-switch">
               <label class="field-label" for="dream-area">
                 梦境周期
@@ -175,13 +176,14 @@
         <form id="period-form" class="period-form">
           <div class="period-header">
             <h3 class="reference-title">全服刷新周期</h3>
-            <p class="panel-desc">单位为小时（1–8760）。仅更改的玩法重新计时，不立即清空进度；到期重置当期进度与领奖记录，保留永久成长。</p>
+            <p class="panel-desc">固定周期为 1–8760 小时. 黑区填 0 时按北京时间每周一、周四 05:00 刷新. 更改周期后保留当前进度, 到期清空当期进度与领奖记录, 保留永久成长.</p>
           </div>
           <div class="period-grid">
             <label class="field-label" for="period-dream">梦境再构<input id="period-dream" name="dream" type="number" min="1" max="8760" required class="form-input"></label>
             <label class="field-label" for="period-core">迭代校验<input id="period-core" name="core" type="number" min="1" max="8760" required class="form-input"></label>
             <label class="field-label" for="period-polyhedron">多维变量<input id="period-polyhedron" name="polyhedron" type="number" min="1" max="8760" required class="form-input"></label>
             <label class="field-label" for="period-neural">神经矩阵·并发序列<input id="period-neural" name="neural" type="number" min="1" max="8760" required class="form-input"></label>
+            <label class="field-label" for="period-mythic">黑区净化<input id="period-mythic" name="mythic" type="number" min="0" max="8760" required class="form-input"></label>
           </div>
           <p id="period-next" class="period-next"></p>
           <div class="form-actions">

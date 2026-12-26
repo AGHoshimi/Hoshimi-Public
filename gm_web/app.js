@@ -304,17 +304,25 @@ byId('dream-switch').addEventListener('click', event => run(async () => {
 }, event.currentTarget));
 document.querySelectorAll('[data-activity-reset]').forEach(button => button.addEventListener('click', () => run(async () => {
   const activity = button.dataset.activityReset;
-  if (confirm(`确认重置当前账号的${button.textContent.replace('重置', '')}？该操作会清空对应周期进度。`)) {
+  const user = currentUser();
+  if (!user) throw new Error('请先选择账号');
+  const scope = activity === 'mythic' ? '普通和终末黑区的当期进度及领奖记录' : '对应周期进度';
+  if (confirm(`确认重置账号 ${user.uid} 的${button.textContent.replace('重置', '')}？将清空${scope}.`)) {
     await action({ action: 'reset_activity', activity });
   }
 }, button)));
 submit('backup-form', form => action({ action: 'backup', note: form.get('note').trim() }));
 submit('period-form', async form => {
-  const hours = Object.fromEntries(['dream', 'core', 'polyhedron', 'neural'].map(key => [key, Number(form.get(key))]));
-  if (Object.values(hours).some(value => !Number.isInteger(value) || value < 1 || value > 8760)) {
-    throw new Error('刷新周期须为 1 至 8760 的整数小时');
+  const hours = {};
+  for (const [key, raw] of form) {
+    const value = Number(raw);
+    const minimum = key === 'mythic' ? 0 : 1;
+    if (!raw.trim() || !Number.isInteger(value) || value < minimum || value > 8760) {
+      throw new Error(`刷新周期须为 ${minimum} 至 8760 的整数小时`);
+    }
+    hours[key] = value;
   }
-  if (confirm('确认修改全服周期？更改的玩法从现在重新计时，当前进度不会立即清空。')) {
+  if (confirm('确认修改全服周期？更改的玩法按新周期计算下次刷新时间, 当前进度会保留.')) {
     await action({ action: 'activity_periods', hours });
   }
 });

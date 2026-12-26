@@ -5,7 +5,7 @@ import time
 from . import user_storage
 
 PERIOD_NAMES = {'dream': '梦境再构', 'core': '迭代校验',
-                'polyhedron': '多维变量', 'neural': '神经矩阵·并发序列'}
+                'polyhedron': '多维变量', 'neural': '神经矩阵·并发序列', 'mythic': '黑区净化'}
 DEFAULT_ANCHOR = 334800  # 1970-01-05 北京时间 05:00，周一业务日。
 NEURAL_ACTIVITY_IDS = (4443301, 4443302, 4443303, 4443304)
 NEURAL_ALL_IDS = tuple(activity for main in NEURAL_ACTIVITY_IDS
@@ -15,19 +15,36 @@ PERIOD_ACTIVITIES = {'polyhedron': (4407301, 4407302),
 
 
 def period_settings(manager=None) -> dict:
-    """读取全服设置；未配置时四类玩法按周一北京时间 05:00 刷新。"""
+    """旧配置的黑区沿用周一和周四 05:00 刷新, 其他玩法默认每周刷新."""
     manager = manager or user_storage.get_user_manager()
     saved = manager._load_json(user_storage.DATA_DIR / 'gm' / 'activity-periods.json', {})
-    return {key: saved.get(key, {'hours': 168, 'anchor': DEFAULT_ANCHOR}) for key in PERIOD_NAMES}
+    return {key: saved.get(key, {'hours': 0 if key == 'mythic' else 168, 'anchor': DEFAULT_ANCHOR})
+            for key in PERIOD_NAMES}
 
 
 def period_window(activity: str, settings=None, now=None) -> tuple[int, int]:
-    """同一周期内起止时间恒定；重启和重复查询不会延长截止时间。"""
+    """按黑区自然周排期或固定小时数计算起止时间, 查询和重启不会延后截止时间."""
     cfg = (settings or period_settings())[activity]
     now = int(time.time()) if now is None else now
+    if activity == 'mythic' and cfg['hours'] == 0:
+        from .mythic_advance import mythic_period_start, mythic_next_start
+        return mythic_period_start(now), mythic_next_start(now)
     duration = cfg['hours'] * 3600
     start = cfg['anchor'] + max(0, (now - cfg['anchor']) // duration) * duration
     return start, start + duration
+
+
+def mythic_period(settings=None, now=None) -> tuple[int, int]:
+    """从同一配置计算黑区期次和截止时间, 调整间隔时接续当前词缀和终末路线."""
+    from .mythic_advance import mythic_cycle
+    settings = settings or period_settings()
+    cfg = settings['mythic']
+    start, end = period_window('mythic', settings, now)
+    if cfg['hours'] == 0:
+        cycle = mythic_cycle(start)
+    else:
+        cycle = (start - cfg['anchor']) // (cfg['hours'] * 3600)
+    return cycle + cfg.get('cycle_offset', 0), end
 
 
 def neural_period(settings=None, now=None) -> tuple[int, int]:
@@ -47,23 +64,35 @@ def period_options(manager=None) -> dict:
 
 
 def save_period_settings(manager, values: dict) -> None:
-    """全部校验后原子保存；仅更改的玩法从保存时起计时，不立即清档。"""
-    if not isinstance(values, dict) or set(values) != set(PERIOD_NAMES):
-        raise ValueError('请提供四类玩法的完整刷新周期')
-    if any(type(hours) is not int or not 1 <= hours <= 8760 for hours in values.values()):
-        raise ValueError('刷新周期须为 1 至 8760 的整数小时')
+    """完整校验后原子保存, 旧版四项请求保留当前黑区排期."""
+    if not isinstance(values, dict) or (values.keys() | {'mythic'}) != PERIOD_NAMES.keys():
+        raise ValueError('请提供完整的玩法刷新周期')
+    for key, hours in values.items():
+        minimum = 0 if key == 'mythic' else 1
+        if type(hours) is not int or not minimum <= hours <= 8760:
+            raise ValueError(f'{PERIOD_NAMES[key]}刷新周期须为 {minimum} 至 8760 的整数小时')
     with manager._lock:
         settings, now = period_settings(manager), int(time.time())
         for key, hours in values.items():
-            if settings[key]['hours'] != hours:
-                settings[key] = {'hours': hours, 'anchor': now}
+            if settings[key]['hours'] == hours:
+                continue
+            updated = {'hours': hours, 'anchor': now}
+            if key == 'mythic':
+                cycle, _ = mythic_period(settings, now)
+                base, _ = mythic_period({'mythic': updated}, now)
+                updated['cycle_offset'] = cycle - base
+            settings[key] = updated
         path = user_storage.DATA_DIR / 'gm' / 'activity-periods.json'
         path.parent.mkdir(parents=True, exist_ok=True)
         manager._save_json(path, settings)
 
 
 def reset_period(user: dict, activity: str) -> None:
-    """只清除当期进度及领奖事实，永久养成、库存与其他玩法不变。"""
+    """清除当期进度、榜单和领奖记录, 保留永久养成和库存."""
+    if activity == 'mythic':
+        from .mythic_advance import _clear_mythic_period_progress
+        _clear_mythic_period_progress(user)
+        return
     from .gm_activity_reset import _reset_core, _reset_polyhedron
     kinds = {'dream': (10, 100), 'core': (67,), 'polyhedron': (52,), 'neural': (93,)}[activity]
     records = user.get('battle_progress', {})
@@ -81,6 +110,7 @@ def reset_period(user: dict, activity: str) -> None:
         if claims:
             user['core_verification_claimed'] = {'0': claims.get('0', [])}
     elif activity == 'polyhedron':
+        user.pop('polyhedron_rank', None)
         if user.get('polyhedron'):
             _reset_polyhedron(user)
             user['polyhedron']['decision']['apply_id_list'] = []
@@ -92,18 +122,25 @@ def reset_period(user: dict, activity: str) -> None:
 
 
 def refresh_periods(user: dict, manager=None, now=None) -> bool:
-    """补齐周期标记并到期重置；首次升级保留旧进度，离线跨多期只重置一次。"""
+    """黑区沿用已有期次判断跨期, 其他玩法以原截止时间判断, 离线跨多期只重置一次."""
+    from .mythic_advance import mythic_period_state
     settings = period_settings(manager)
     now = int(time.time()) if now is None else now
     markers = user.setdefault('activity_periods', {})
     changed = False
     for key, cfg in settings.items():
-        start, end = period_window(key, settings, now)
-        marker = {**cfg, 'next': end}
+        if key == 'mythic':
+            cycle, end = mythic_period(settings, now)
+            if user.get('mythic_cycle') != cycle:
+                mythic_period_state(user, cycle=cycle)
+                changed = True
+        else:
+            _, end = period_window(key, settings, now)
+        marker = {'hours': cfg['hours'], 'anchor': cfg['anchor'], 'next': end}
         previous = markers.get(key)
         if previous == marker:
             continue
-        if previous:
+        if previous and key != 'mythic':
             same = previous['anchor'] == cfg['anchor'] and previous['hours'] == cfg['hours']
             expired = (same and previous['next'] <= now or not same and (
                 previous['next'] <= cfg['anchor'] or now >= cfg['anchor'] + cfg['hours'] * 3600))

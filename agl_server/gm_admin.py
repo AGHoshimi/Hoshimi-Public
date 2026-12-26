@@ -243,8 +243,9 @@ def gm_response(request_line, body, headers, peer, sync_account, sync_notice, on
                           *(push for key in PERIOD_NAMES
                             for push in activity_pushes(user, key))]
                 sync_account(target, pushes)
-            message = '刷新周期已保存；更改的玩法从现在开始计时，不立即清空进度'
-            details = '；'.join(f'{PERIOD_NAMES[key]} {hours} 小时' for key, hours in values['hours'].items())
+            message = '刷新周期已保存, 当前进度保留至下次刷新'
+            details = '；'.join(f'{PERIOD_NAMES[key]} {hours} 小时' if hours else '黑区净化 周一和周四 05:00'
+                               for key, hours in values['hours'].items())
         elif action == 'command':
             command = values.get('command')
             if not isinstance(command, str):

@@ -1,5 +1,5 @@
 from .challenge_data import (boss_activity_options, boss_area, boss_data,
-                            challenge_catalog, core_data)
+                            challenge_catalog, core_data, mythic_pushes)
 from .polyhedron_game import normalize_data, polyhedron_catalog, polyhedron_data
 
 
@@ -67,7 +67,11 @@ def _reset_polyhedron(user: dict) -> None:
 
 
 def reset_activity(user: dict, activity: str, area_id=None, group_id=None) -> tuple[str, list[tuple]]:
-    """按白名单重置周期活动，并返回活动名与需要下发的页面推送。"""
+    """按白名单重置账号当期进度, 返回活动名和页面推送."""
+    if activity == 'mythic':
+        from .activity_periods import reset_period
+        reset_period(user, activity)
+        return '黑区净化', mythic_pushes(user)
     if activity == 'core':
         _remove_progress(user, 67, (row['stage_id'] for row in challenge_catalog()['core']))
         _reset_core(user)
@@ -82,7 +86,9 @@ def reset_activity(user: dict, activity: str, area_id=None, group_id=None) -> tu
 
 
 def activity_pushes(user: dict, activity: str) -> list[tuple]:
-    """生成指定周期活动的页面推送，供重置与在线同步复用。"""
+    """为重置和在线同步生成指定周期活动的页面推送."""
+    if activity == 'mythic':
+        return mythic_pushes(user)
     if activity == 'dream':
         return boss_data(user)
     if activity == 'polyhedron':
