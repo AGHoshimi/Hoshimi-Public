@@ -11,7 +11,7 @@
 - ``14516 -> 14517``：改名，成功后把当前时间追加到 ``time_list``；客户端用
   ``time_list`` 最后一条加 ``wedding_rename_time`` 判断改名冷却。
 
-``14518`` 在当前客户端 ``p14_pb`` 中没有 ``sc_14519``，因此不参与分发。
+旧查询 14518 由账号查询入口重发誓约和任务页面, 客户端没有 sc_14519.
 存档只保存协议真正下发的字段，等级与冷却一律现算，不落盘。
 """
 
@@ -23,7 +23,6 @@ from .gameplay_protocol import read_client_data
 from .hero_oath_task import task_progress_value
 
 # 誓约相关 CS 指令：14510 读剧情、14512 提交任务、14514 建立誓约或换婚纱照、14516 改名。
-# 14518 没有对应的 SC 协议，无法确认真实语义，不纳入分发以免凭空回包。
 OATH_COMMANDS = {14510, 14512, 14514, 14516}
 # 一天秒数，用于把 ``wedding_rename_time`` 的天数换算为改名冷却。
 DAY_SECONDS = 86400

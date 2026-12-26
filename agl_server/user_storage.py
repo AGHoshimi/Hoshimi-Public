@@ -289,14 +289,16 @@ class UserManager:
             return self._login_with_password(meta, user, password)
 
     def _login_with_password(self, meta: dict, user: dict, password: str) -> dict:
-        """在账号锁内验证或首次绑定密码，轮换令牌并先写存档再更新索引。"""
+        """在账号锁内验证或首次绑定密码, 保留已有昵称, 轮换令牌后先写存档再更新索引."""
         if user.get('password_auth') and not password_matches(password, user['password_auth']):
             raise ValueError('账号或密码错误')
         if not user.get('password_auth'):
             user['password_auth'] = password_record(password)
         meta['tokens'].pop(user.get('token'), None)
         user['token'] = secrets.token_urlsafe(32)
-        user['nick'] = user['account']
+        nick = user.get('nick')
+        if not isinstance(nick, str) or not nick:
+            user['nick'] = user['account']
         record_login(user, int(time.time()))
         meta['tokens'][user['token']] = user['uid']
         self.save_user(user)
@@ -519,12 +521,14 @@ class UserManager:
         return False, f'未知 GM 指令：{cmd_type}'
 
     def update_custom_stickers(self, uid: int, stickers: List[int]):
+        """只更新已存在账号的自定义表情, 保留解锁清单并向调用方报告写入失败."""
         with self._lock:
             user_file = USERS_DIR / f"{uid}.json"
             user_data = self._load_json(user_file, None)
-            if user_data:
-                user_data["custom_stickers"] = stickers
-                self._save_json(user_file, user_data)
+            if not user_data:
+                raise OSError('自定义表情存档不可用')
+            user_data["custom_stickers"] = stickers
+            self._save_json(user_file, user_data)
 
     def _load_chat(self, path: Path) -> list[dict]:
         """只有缺失文件视为空历史，读取或解析失败时保留原文件。"""

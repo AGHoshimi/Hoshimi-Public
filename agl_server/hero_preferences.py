@@ -32,7 +32,7 @@ def select_admin_skin(user: dict, player_id: int, skin_id: int) -> bool:
 
 
 def hero_info_data(user: dict) -> dict:
-    """恢复角色及独立皮肤库存；只有皮肤的角色保持未解锁。"""
+    """恢复角色养成、任务记录和独立皮肤库存, 仅有皮肤的角色保持未解锁."""
     heroes = deepcopy(user.get('heroes', []))
     by_id = {h['id']: h for h in heroes}
     trials = active_trials(user, 'skin_trials')
@@ -65,6 +65,8 @@ def hero_info_data(user: dict) -> dict:
         saved = next((h for h in user.get('heroes', []) if h['id'] == base['id']), {})
         base['exp'] = saved.get('exp', base['exp'])
         info['weapon_module_assignment'] = saved.get('module_assignment', info['weapon_module_assignment'])
+        if 'clear_mission_list' in saved:
+            info['clear_mission_list'] = list(saved['clear_mission_list'])
         base['weapon']['servant_uid'] = saved.get('servant_uid', base['weapon']['servant_uid'])
         for skill in base['skill']:
             skill['skill_level'] = saved.get('skill_levels', {}).get(str(skill['skill_id']), skill['skill_level'])
