@@ -1036,7 +1036,7 @@ def make_rewards(data: dict, user: dict | None = None,
 
 
 def polyhedron_end(user: dict, data: dict, success: bool) -> None:
-    """一局仅结算一次；经验按官服实测的战斗层数计，point 暂保留旧近似。"""
+    """一局仅结算一次, 经验按战斗层数计, 按队长保存本地近似分和对应阵容."""
     data['game']['state'] = 3
     user.pop(SPECIAL_RETURN_KEY, None)
     user.pop('polyhedron_recruit', None)
@@ -1056,6 +1056,12 @@ def polyhedron_end(user: dict, data: dict, success: bool) -> None:
     # 保留旧近似仅用于本地兼容，不能把它当成官服公式。
     value = completed*75000*multiplier//1000
     user['polyhedron_settlement'] = {'point': value, 'decision_exp': decision_exp, 'terminal_exp': terminal_exp}
+    if value > 0 and data.get('activity_id') == 4407302:
+        leader = str(data['game']['start_info']['leader']['hero_id'])
+        records = user.setdefault('polyhedron_rank', {})
+        if value > records.get(leader, {}).get('score', 0):
+            heroes = data['game'].get('progress', {}).get('fight_hero_id_list', [])
+            records[leader] = dict(activity_id=data['activity_id'], score=value, difficulty=difficulty, heroes=list(heroes))
     if success and difficulty not in data['clear_difficulty_list']:
         data['clear_difficulty_list'].append(difficulty)
     if success:

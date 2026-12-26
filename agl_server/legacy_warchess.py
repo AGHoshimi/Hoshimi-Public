@@ -1,0 +1,593 @@
+"""旧版战棋的按章存档, 六向移动和配置驱动的格子事件."""
+
+from functools import lru_cache
+import json
+import time
+
+from .activity_data import build_available_activities
+from .battle_rewards import drop_config, inventory_pushes, roll_drops
+from .challenge_data import challenge_catalog
+from .client_text_assets import client_texts
+from .gameplay_protocol import read_client_data
+from .item_catalog import give_items
+
+LEGACY_CHESS_COMMANDS = {49002, 49004, 49006, 49008, 49014, 49016, 49024}
+_STEPS = ((1, 1), (0, 1), (-1, 0), (-1, -1), (0, -1), (1, 0))
+_BULLET = 106021
+
+
+@lru_cache(maxsize=1)
+def _rules() -> dict:
+    """仅提取能够完整处理的事件和可移动格, 不执行未知脚本的奖励子集."""
+    return read_client_data('''(function()
+    local r={walk={},interact={},events={},artifacts={},debuffs={},weights={}}
+    local hex=require('WarchessHexCfg')
+    for _,id in ipairs(hex.all) do
+        local cell=hex[id]
+        if cell.move==1 and cell.interact==0 then r.walk[tostring(id)]=true end
+        r.interact[tostring(id)]=cell.interact
+    end
+    local items=require('WarchessItemCfg')
+    for _,id in ipairs(items.all) do
+        local item=items[id]
+        if item.identify_buff==0 then r.artifacts[#r.artifacts+1]={id,item.item_rare} end
+        if item.identify_buff==1 then r.debuffs[tostring(id)]=true end
+    end
+    local rare=require('WarchessRareCfg')
+    for _,id in ipairs(rare.all) do r.weights[#r.weights+1]=rare[id].rare_weight end
+    local function parse(event,group,branch)
+        for _,cmd in ipairs(group) do
+            local op=cmd[1]
+            local step
+            if op==10203 or op==10204 then event.box=op event.drop=cmd[2]
+            elseif op==10201 then event.stage=cmd[2]
+            elseif op==10202 then event.choose=true
+            elseif op==10205 then event.debuff=cmd[2]
+            elseif op==10206 then event.purify=true
+            elseif op==10301 or op==10310 then
+                event.replace=cmd[2]
+                step={here=true,tag=cmd[2]}
+            elseif op==10302 then step={x=cmd[2],z=cmd[3],tag=cmd[4]}
+            elseif op==10303 or op==10308 then step={here=true,states=cmd[2]}
+            elseif op==10304 or op==10309 then step={x=cmd[2],z=cmd[3],states=cmd[4]}
+            elseif op==10306 then step={x=cmd[2],z=cmd[3],rotate=cmd[4]}
+            elseif op==10403 then event.teleport={cmd[2],cmd[3]}
+            elseif op==10501 then event.item=cmd[2] event.amount=cmd[3]
+            elseif op==10502 then
+                event.cost=cmd[2] event.amount=cmd[3]
+                step={here=true,states={cmd[4]}}
+            elseif op==10601 and branch then
+                if not parse(event,branch) then return false end
+            elseif op==10602 then
+                if not parse(event,cmd[2]) then return false end
+            elseif op==11004 then event.stock=cmd[2]
+            elseif op==11005 then event.empty=cmd[3]
+            elseif op==11006 then event.charge=true
+            elseif op>=10101 and op<=10107 then event.story=true
+            elseif op~=10000 and op~=10307 and op~=10701 and op~=10702 and op~=10703 then return false end
+            if step then
+                event.steps=event.steps or {}
+                table.insert(event.steps,step)
+            end
+        end
+        if event.story then
+            event.story=nil
+            if not next(event) then event.story=true end
+        end
+        return true
+    end
+    local pools=require('WarchessEventPoolCfg')
+    for _,id in ipairs(pools.all) do
+        local group=pools[id].event_group
+        if type(group)=='table' then
+            local branches
+            for _,cmd in ipairs(group) do if cmd[1]==10601 then branches=cmd[2] end end
+            local event={}
+            if branches then
+                local states={}
+                for _,branch in ipairs(branches) do
+                    local variant={}
+                    if parse(variant,group,branch[2]) and next(variant) then states[tostring(branch[1])]=variant end
+                end
+                if next(states) then event.branches=states end
+            elseif not parse(event,group) then event={} end
+            if next(event) then r.events[tostring(id)]=event end
+        end
+    end
+    return r
+end)()''')
+
+
+@lru_cache(maxsize=40)
+def _board(chapter: int) -> tuple:
+    """按实际坐标重建索引. 新局以行优先的首块普通地皮为本地起点."""
+    raw = client_texts('combattle/map/chess.ys').get(str(chapter))
+    if not raw:
+        raise ValueError('旧战棋地图缺失')
+    data = json.loads(raw)
+    width, height = data['width'], data['height']
+    cells = {(c['x'], c['z']): c for c in data['mapInfo']}
+    if (data['id'] != str(chapter) or not 0 < width < 1000 or not 0 < height < 1000
+            or len(cells) != width * height or len(cells) != len(data['mapInfo'])
+            or any(not (0 <= x < width and 0 <= z < height) for x, z in cells)):
+        raise ValueError('旧战棋坐标无效')
+    start = min((p for p, c in cells.items() if c['typeID'] == 10101 and not c['status']),
+                key=lambda p: (p[1], p[0]), default=None)
+    if start is None:
+        raise ValueError('旧战棋地图缺少可用起点')
+    return width, height, cells, data['extendInfo'] or [], start
+
+
+def _position(point: dict) -> tuple:
+    """拒绝缺失或非整数坐标, 保留坐标零值."""
+    if not isinstance(point, dict) or any(type(point.get(k)) is not int for k in ('x', 'z')):
+        raise ValueError('旧战棋坐标缺失')
+    return point['x'], point['z']
+
+
+def _boxes(row: dict) -> list:
+    """只用已经成功写入的宝箱格统计章节进度."""
+    counts = [c.get('box') for c in row.get('changes', []) if isinstance(c, dict)]
+    return [dict(id=i, num=counts.count(i)) for i in (10203, 10204) if i in counts]
+
+
+def legacy_chess_page(user: dict, levels: list) -> dict:
+    """登录和退出共用章节进度, 已有活动档案按活动分组."""
+    state = user.get('legacy_chess', {})
+    chapters = state.get('chapters', {}) if isinstance(state, dict) else {}
+    groups = {}
+    for cfg in levels:
+        aid, chapter = cfg['activity'], cfg['id_level']
+        row = chapters.get(str(chapter)) if isinstance(chapters, dict) else None
+        if aid and not row:
+            continue
+        page = groups.setdefault(aid, dict(activity_id=aid, chapter=0, chapter_info=[]))
+        info = dict(chapter_id=chapter)
+        if isinstance(row, dict):
+            try:
+                info['box'] = _boxes(row)
+            except (TypeError, AttributeError):
+                pass
+            if state.get('active') == chapter:
+                page['chapter'] = chapter
+        page['chapter_info'].append(info)
+    return dict(chess_map_list=list(groups.values()))
+
+
+def _locked(user: dict, chapters: dict, cfg: dict, levels: dict) -> int:
+    """活动期次, 前置地图进度与剧情通关须同时满足."""
+    if cfg['activity']:
+        now = int(time.time())
+        if not any(a['activity_id'] == cfg['activity'] and a['state'] == 1
+                   and a.get('start_time', 0) <= now < a.get('stop_time', 2**32) for a in build_available_activities()):
+            return 6605
+    if cfg['unlock_condition']:
+        kind, (_, stage) = cfg['unlock_condition']
+        key = f'{601 if kind == 1 else 1}:{stage}'
+        if kind not in (1, 2) or not user.get('battle_progress', {}).get(key, {}).get('clear_times'):
+            return 6605
+    previous = cfg['unlock_level']
+    if previous:
+        base = levels[previous]
+        boxes = _boxes(chapters.get(str(previous), {}))
+        score = sum(b['num'] * base['sbox_progress' if b['id'] == 10203 else 'lbox_progress'] for b in boxes)
+        if score < base['success_progress']:
+            return 6606
+    return 0
+
+
+def _reveal(fog: list, board: tuple, pos: tuple) -> None:
+    """按客户端高位优先的 32 位雾图点亮当前位置和六邻格."""
+    for dx, dz in ((0, 0), *_STEPS):
+        x, z = pos[0] + dx, pos[1] + dz
+        if (x, z) in board[2]:
+            word, bit = divmod(z * board[0] + x, 32)
+            fog[word] |= 1 << (31 - bit)
+
+
+def _uint(value) -> bool:
+    """限定协议无符号整数字段, 拒绝布尔值和负数."""
+    return type(value) is int and 0 <= value < 2**32
+
+
+def _restore(chapters: dict, chapter: int, board: tuple) -> tuple:
+    """恢复存档并验证所有已变更坐标, 防止坏档重置后重复开箱."""
+    width, height, cells, extensions, start = board
+    key = str(chapter)
+    if key not in chapters:
+        fog = [0] * ((width * height + 31) // 32)
+        _reveal(fog, board, start)
+        chapters[key] = dict(pos=dict(x=start[0], z=start[1]), direction=0, changes=[], items={},
+                             artifacts=[], fog=fog, detector=[], hp=100, hp_list=[])
+    row = chapters[key]
+    if (not isinstance(row, dict) or _position(row['pos']) not in cells
+            or not _uint(row['direction']) or row['direction'] >= 6
+            or not isinstance(row['changes'], list) or not isinstance(row['items'], dict)
+            or not isinstance(row['artifacts'], list) or not isinstance(row['hp_list'], list)
+            or not isinstance(row['fog'], list) or len(row['fog']) != (width * height + 31) // 32
+            or any(not _uint(n) for n in row['fog'])
+            or any(not _uint(n) or not n for n in row['artifacts'])
+            or len(set(row['artifacts'])) != len(row['artifacts'])
+            or any(not isinstance(hr, dict) or not _uint(hr.get('id')) or not hr['id']
+                   or not _uint(hr.get('hp')) or hr['hp'] > 10000 for hr in row['hp_list'])
+            or len({hr['id'] for hr in row['hp_list']}) != len(row['hp_list'])
+            or any(not k.isdecimal() or str(int(k)) != k or not 0 < int(k) < 2**32
+                   or type(n) is not int or not 0 <= n < 2**32 for k, n in row['items'].items())
+            or not isinstance(row['detector'], list) or any(not _uint(n) for n in row['detector'])
+            or row['detector'] and tuple(row['detector']) not in cells or not _uint(row['hp']) or row['hp'] > 100):
+        raise ValueError('旧战棋存档无效')
+    changes = {}
+    for change in row['changes']:
+        point = _position(change['pos'])
+        if (point not in cells or point in changes or not _uint(change['tag']) or change['tag'] > len(extensions)
+                or not _uint(change['state']) or not _uint(change['rotation'])
+                or not isinstance(change['attribute'], list) or any(not _uint(n) for n in change['attribute'])
+                or not _uint(change.get('box', 0)) or change.get('box', 0) not in (0, 10203, 10204)):
+            raise ValueError('旧战棋变更格无效')
+        changes[point] = change
+    if 'pending' in row:
+        pending = row['pending']
+        point = _position(pending['pos'])
+        x, z = _position(row['pos'])
+        event = _event(board, changes, point)
+        if ((point[0] - x, point[1] - z) not in _STEPS or not _uint(pending['stage'])
+                or not _uint(pending['tag']) or not event.get('stage') or pending['stage'] != event['stage']
+                or pending['tag'] != event.get('replace', 0)
+                or 'battle' in pending and (type(pending['battle']) is not int or not 0 < pending['battle'] < 2**63)):
+            raise ValueError('旧战棋战斗记录无效')
+    return row, changes
+
+
+def _cell(board: tuple, changes: dict, point: tuple) -> tuple:
+    """扩展格从 1 开始编号, 缺少独立状态配置时按基础地格判断通行和交互."""
+    change = changes.get(point, {})
+    tag = change.get('tag', 0)
+    cell = board[3][tag - 1] if tag else board[2][point]
+    status = change.get('state', cell['status'])
+    key = cell['typeID'] * 10 + status
+    if not status or str(key) not in _rules()['interact']:
+        key = cell['typeID']
+    return cell, key
+
+
+def _event(board: tuple, changes: dict, point: tuple) -> dict:
+    """按当前地格和状态选择事件分支, 结算时重新读取地图配置."""
+    cell, _ = _cell(board, changes, point)
+    if not cell['paramList']:
+        return {}
+    event = _rules()['events'].get(str(cell['paramList'][0]), {})
+    if 'branches' in event:
+        state = changes[point]['state'] if point in changes else cell['status']
+        return event['branches'].get(str(state), {})
+    return event
+
+
+def _change(row: dict, changes: dict, board: tuple, point: tuple, tag: int, status: int = 0) -> dict:
+    """只替换指定格子的显示状态, 保留不可重复领取标记."""
+    if point not in board[2] or not 0 <= tag <= len(board[3]):
+        raise ValueError('旧战棋事件目标无效')
+    if point not in changes:
+        changes[point] = dict(pos=dict(x=point[0], z=point[1]))
+        row['changes'].append(changes[point])
+    cell = board[3][tag-1] if tag else board[2][point]
+    change = changes[point]
+    change.update(tag=tag, state=status, rotation=cell['rotationY'], attribute=[])
+    return change
+
+
+def _apply_steps(row: dict, changes: dict, board: tuple, point: tuple, event: dict) -> None:
+    """顺序执行替换, 状态循环和旋转, 各联动格独立读取自己的原状态."""
+    for step in event.get('steps', []):
+        target = point if step.get('here') else (step['x'], step['z'])
+        if target not in board[2] or not 0 <= step.get('tag', 0) <= len(board[3]):
+            raise ValueError('旧战棋事件目标无效')
+        if 'tag' in step:
+            tag = step['tag']
+            cell = board[3][tag - 1] if tag else board[2][target]
+            _change(row, changes, board, target, tag, cell['status'])
+            continue
+        change = changes.get(target)
+        if change is None:
+            change = _change(row, changes, board, target, 0, board[2][target]['status'])
+        if 'rotate' in step:
+            change['rotation'] = (change['rotation'] + 60 * step['rotate']) % 360
+        else:
+            states = step['states']
+            if not states:
+                raise ValueError('旧战棋格子状态序列为空')
+            index = states.index(change['state']) + 1 if change['state'] in states else 0
+            change['state'] = states[index % len(states)]
+    if 'box' in event:
+        changes[point]['box'] = event['box']
+
+
+def _finish_event(row: dict, changes: dict, board: tuple, point: tuple, event: dict) -> int:
+    """同一事件的物品与地格同时生效, 需要战斗的事件延迟到首次获胜."""
+    items = row['items']
+    if 'item' in event:
+        key = str(event['item'])
+        if event['amount'] <= 0 or items.get(key, 0) + event['amount'] >= 2**32:
+            return 6603
+        items[key] = items.get(key, 0) + event['amount']
+    if 'debuff' in event:
+        if str(event['debuff']) not in _rules()['debuffs']:
+            return 6603
+        if event['debuff'] not in row['artifacts']:
+            row['artifacts'].append(event['debuff'])
+    _apply_steps(row, changes, board, point, event)
+    if 'charge' in event:
+        change = changes.get(point)
+        if change is None:
+            return 6603
+        stock = event.get('stock') or (change['attribute'] or [0])[0]
+        amount = min(stock, 3 - items.get(str(_BULLET), 0))
+        if amount <= 0:
+            return 6603
+        items[str(_BULLET)] = items.get(str(_BULLET), 0) + amount
+        change['attribute'] = [stock - amount]
+        if stock == amount and 'empty' in event:
+            change['state'] = event['empty']
+    return 0
+
+
+def _map_page(row: dict, board: tuple, cfg: dict) -> dict:
+    """按旧协议投影地图和背包, 非雾图只传两维尺寸."""
+    bag = dict(item=[dict(type=int(k), num=n) for k, n in sorted(row['items'].items(), key=lambda p: int(p[0])) if n],
+               artifact=row['artifacts'])
+    changes = [{k: c[k] for k in ('tag', 'pos', 'state', 'attribute', 'rotation')} for c in row['changes']]
+    page = dict(pos=row['pos'], direction=row['direction'], bag=bag, hp_list=row['hp_list'], map=changes,
+                is_viewed_log=False, is_fog=bool(cfg['is_fog']), fog=row['fog'] if cfg['is_fog'] else list(board[:2]))
+    if 2 in cfg['extra_gameplay']:
+        page['extra_gameplay'] = dict(ocean_gameplay=dict(research_vessel_hp=row['hp'], detector_pos=row['detector']))
+    return page
+
+
+def _move(row: dict, changes: dict, board: tuple, path: list) -> int:
+    """按路径逐步验证方向和通行性, 请求失败时由外层丢弃整个副本."""
+    last = _position(row['pos'])
+    if not path:
+        return 6604
+    for i, point in enumerate(path):
+        pos = _position(point)
+        if pos not in board[2]:
+            return 6602
+        if i == 0 and pos == last and len(path) > 1:
+            continue
+        step = pos[0] - last[0], pos[1] - last[1]
+        if step not in _STEPS:
+            return 6601
+        _, key = _cell(board, changes, pos)
+        if str(key) not in _rules()['walk']:
+            event = _event(board, changes, pos)
+            if _rules()['interact'].get(str(key)) != 2:
+                return 6604
+            if 'debuff' in event:
+                if i != len(path) - 1 or _finish_event(row, changes, board, pos, event):
+                    return 6604
+            elif not event.get('story'):
+                return 6604
+        _reveal(row['fog'], board, pos)
+        row.update(pos=point, direction=_STEPS.index(step))
+        last = pos
+    row.pop('pending', None)
+    return 0
+
+
+def _choices(row: dict, point: tuple) -> list:
+    """按已取得神器数读取稀有度权重, 同一格重连时稳定提供三个未获得的选项."""
+    rules = _rules()
+    weights = rules['weights'][min(len(row['artifacts']), len(rules['weights']) - 1)]
+    pool = [(i, weights[rare-1]) for i, rare in rules['artifacts'] if i not in row['artifacts']]
+    seed = point[0] + point[1] * 1000
+    result = []
+    for _ in range(3):
+        if not pool:
+            raise ValueError('可选神器不足')
+        seed = (seed * 48271) % 2147483647
+        total = sum(n for _, n in pool)
+        target = seed % (total or len(pool))
+        for index, (item, weight) in enumerate(pool):
+            target -= weight if total else 1
+            if target < 0:
+                result.append(item)
+                pool.pop(index)
+                break
+    return result
+
+
+def _touch(user: dict, row: dict, changes: dict, board: tuple, request: dict) -> tuple:
+    """处理相邻格事件, 宝箱按实际掉落库与格子变更一次提交."""
+    point = _position(request['pos'])
+    x, z = _position(row['pos'])
+    if point not in board[2]:
+        return 6602, [], []
+    if (point[0] - x, point[1] - z) not in _STEPS:
+        return 6601, [], []
+    cell, key = _cell(board, changes, point)
+    event = _event(board, changes, point)
+    param = request.get('param', 0)
+    if (request['type'] != 1 or _rules()['interact'].get(str(key)) != 1 or not event
+            or param and not (event.get('choose') or event.get('purify'))):
+        return 6603, [], []
+    old = changes.get(point, dict(state=cell['status']))
+    row.pop('pending', None)
+    tag = event.get('replace', 0)
+    items = row['items']
+    after = []
+    if 'stage' in event:
+        if event.get('charge') and items.get(str(_BULLET), 0) >= 3:
+            return 6603, [], []
+        row['pending'] = dict(pos=request['pos'], stage=event['stage'], tag=tag)
+        return 0, [], []
+    if 'teleport' in event:
+        target = tuple(event['teleport'])
+        if target not in board[2] or str(_cell(board, changes, target)[1]) not in _rules()['walk']:
+            return 6604, [], []
+        row['pos'] = dict(x=target[0], z=target[1])
+        _reveal(row['fog'], board, target)
+    if 'purify' in event:
+        if not param:
+            return 0, [], []
+        if str(param) not in _rules()['debuffs'] or param not in row['artifacts']:
+            return 6608, [], []
+        row['artifacts'].remove(param)
+    if 'choose' in event:
+        choices = _choices(row, point)
+        if not param:
+            change = _change(row, changes, board, point, old.get('tag', 0), old['state'])
+            change['attribute'] = choices
+            return 0, [(49011, dict(pos=request['pos'], tag=old.get('tag', 0), event_id=10202, attribute=choices))], []
+        if old.get('attribute') != choices or param not in choices:
+            return 6608, [], []
+        row['artifacts'].append(param)
+    if 'box' in event:
+        if old.get('box') or not tag:
+            return 6603, [], []
+        give_items(user, roll_drops(drop_config(event['drop']), 1))
+        after = inventory_pushes(user)
+    if 'cost' in event:
+        key = str(event['cost'])
+        if old['state'] or event['amount'] <= 0:
+            return 6603, [], []
+        if items.get(key, 0) < event['amount']:
+            return 6607, [], []
+        items[key] -= event['amount']
+    code = _finish_event(row, changes, board, point, event)
+    if code:
+        return code, [], []
+    return 0, [], after
+
+
+def _switch_ship(row: dict, board: tuple, kind: int) -> int:
+    """探测器放置在船尾的相邻格, 回收后恢复船只控制."""
+    if kind == 1:
+        if not row['detector']:
+            return 6615
+        row['detector'] = []
+        return 0
+    if kind != 2 or not row['hp']:
+        return 6612
+    if row['detector']:
+        return 6614
+    x, z = _position(row['pos'])
+    dx, dz = _STEPS[(row['direction'] + 3) % 6]
+    if (x + dx, z + dz) not in board[2] or board[2][x + dx, z + dz]['typeID'] == 10100:
+        return 6612
+    row['detector'] = [x + dx, z + dz]
+    return 0
+
+
+def legacy_chess_request(user: dict, command: int, request: dict) -> tuple:
+    """只操作当前探索章节, 退出保留已开宝箱和可恢复的地图进度."""
+    state = user.setdefault('legacy_chess', dict(active=0, chapters={}))
+    if not isinstance(state, dict) or not isinstance(state.get('chapters'), dict) or type(state.get('active')) is not int:
+        raise ValueError('旧战棋存档无效')
+    chapter = request['chapter_id'] if command == 49002 else state['active']
+    if not chapter and command != 49002:
+        return dict(result=6600), [], []
+    levels = {r['id_level']: r for r in challenge_catalog()['chess']}
+    cfg = levels.get(chapter)
+    if not cfg:
+        return dict(result=6605), [], []
+    if command == 49008 or state['active'] != chapter:
+        old = state['chapters'].get(str(state['active']))
+        if isinstance(old, dict):
+            old.pop('pending', None)
+    if command == 49008:
+        state['active'] = 0
+        return dict(result=0), [], [(49001, legacy_chess_page(user, levels.values()))]
+    try:
+        code = _locked(user, state['chapters'], cfg, levels)
+        if code:
+            return dict(result=code), [], []
+        board = _board(chapter)
+        row, changes = _restore(state['chapters'], chapter, board)
+    except (AttributeError, TypeError, IndexError, KeyError, ValueError, OSError, ImportError):
+        return dict(result=6610), [], []
+    if command == 49002:
+        state['active'] = chapter
+        return dict(result=0, map_info=_map_page(row, board, cfg)), [], []
+    if command == 49004:
+        code = _move(row, changes, board, request['path'])
+    elif command == 49006:
+        code, before, after = _touch(user, row, changes, board, request)
+        return dict(result=code), before, after
+    elif command == 49014:
+        if not row['hp_list']:
+            return dict(result=10), [], []
+        return dict(result=0), [(49013, dict(hp_list=row['hp_list']))], []
+    elif command == 49016:
+        if 1 not in cfg['extra_gameplay'] or not 0 < row['items'].get(str(_BULLET), 0) <= 3:
+            return dict(result=6603), [], []
+        row['items'][str(_BULLET)] -= 1
+    elif command == 49024:
+        code = _switch_ship(row, board, request['type']) if 2 in cfg['extra_gameplay'] else 6612
+    else:
+        raise ValueError('未知旧战棋请求')
+    return dict(result=code), [], []
+
+
+def bind_chess_battle(user: dict, battle: dict) -> None:
+    """已有地图时将本次开战和触发格绑定, 独立关卡沿用原有入口."""
+    state = user.get('legacy_chess', {})
+    chapter = state.get('active')
+    if not chapter:
+        return
+    pending = state['chapters'][str(chapter)].get('pending')
+    if not pending or pending['stage'] != battle['common']['dest'] or battle['common'].get('battle_times', 1) > 1:
+        raise ValueError('战棋关卡与触发格不符')
+    battle['chess_chapter'] = chapter
+    pending['battle'] = battle['id']
+
+
+def _battle_health(row: dict, common: dict, characters: list) -> None:
+    """原生战报按实际出战角色更新万分比, 保留未上报角色及无血量的旧战报."""
+    from .battle_data import _resolve_battle_hero_id
+    from .neural_matrix import report_hero
+
+    expected = {_resolve_battle_hero_id(h['hero_id'], h['hero_type'])
+                for h in common['hero_list'] if h['hero_id']}
+    health = {h['id']: h for h in row['hp_list']}
+    reported = set()
+    for character in characters:
+        if not isinstance(character, dict):
+            raise ValueError('战棋战报角色无效')
+        current, maximum = character.get('2', 0), character.get('3', 0)
+        if type(current) is not int or type(maximum) is not int:
+            raise ValueError('战棋战报生命值无效')
+        if current == maximum == 0:
+            continue
+        if (not _uint(character.get('1')) or not character['1']
+                or not 0 <= current <= maximum < 2**63 or not maximum):
+            raise ValueError('战棋战报生命值无效')
+        hero = report_hero(character['1'])
+        if hero not in expected or hero in reported:
+            raise ValueError('战棋战报角色与出战队伍不一致')
+        reported.add(hero)
+        if hero not in health:
+            health[hero] = dict(id=hero)
+            row['hp_list'].append(health[hero])
+        health[hero]['hp'] = current * 10000 // maximum
+
+
+def settle_chess_battle(user: dict, battle: dict, result: int, info: dict) -> None:
+    """只结算同一章节同一场战斗, 失败保留原怪物格."""
+    state = user.get('legacy_chess', {})
+    chapter = battle['chess_chapter']
+    row = state.get('chapters', {}).get(str(chapter), {})
+    pending = row.get('pending')
+    if (state.get('active') != chapter or not pending or pending.get('battle') != battle['id']
+            or pending['stage'] != battle['common']['dest']):
+        raise ValueError('战棋战斗状态已改变')
+    board = _board(chapter)
+    try:
+        row, changes = _restore(state['chapters'], chapter, board)
+    except (AttributeError, TypeError, IndexError, KeyError) as error:
+        raise ValueError('战棋战斗记录无效') from error
+    if result in (1, 2) and info.get('characters'):
+        _battle_health(row, battle['common'], info['characters'])
+    if result == 1:
+        point = _position(pending['pos'])
+        if _finish_event(row, changes, board, point, _event(board, changes, point)):
+            raise ValueError('战棋战斗事件无效')
+    del row['pending']
