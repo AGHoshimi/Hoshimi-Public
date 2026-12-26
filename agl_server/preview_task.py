@@ -6,6 +6,9 @@ import time
 from .activity_data import build_available_activities
 from .gameplay_protocol import read_client_data
 from .item_catalog import give_items
+from .preview_activities import PREVIEW_BATTLES, PREVIEW_COMMANDS, preview_activity_value
+from .preview_battle import (RECORD_CONDITIONS, VICTORY_CONDITIONS, preview_growth_value, preview_record_value,
+                             preview_reforge_chapter, preview_victory_matches)
 
 
 PREVIEW_TASK_TEMPLATE = 200
@@ -97,27 +100,125 @@ def _assignment_count(saved: dict, ids: list) -> int:
     return sum(saved.get(str(task), {}).get('complete_flag') == 1 for task in ids)
 
 
+def _challenge_battle(user: dict):
+    """独立预览期同样校验战绩, 非法旧档不影响其他预览任务的展示."""
+    from .server_clock import business_day
+    from .sp_hero_battle import sp_battle_state
+    try:
+        return sp_battle_state(user, business_day(int(time.time())), False)
+    except ValueError:
+        return None
+
+
+def _all_stages_cleared(user: dict, cfg: dict) -> bool:
+    """整组通关只认对应复刻的记录, 迷蝶两项的父编号互换, 以配置关卡集绑定子活动."""
+    parent, stages = cfg['additional_parameter']
+    if not stages:
+        return False
+    if cfg['id'] == 150069 and parent == 1061081:
+        from .parkour import _catalog
+        children = {row['stage']: child for child, row in _catalog().items() if row['parent'] == 1061101}
+        records = user.get('battle_progress', {})
+        return all(stage in children and records.get(f'24:{children[stage]}', {}).get('clear_times', 0) > 0
+                   for stage in stages)
+    if cfg['id'] == 150070 and parent == 1061101:
+        from .first_pass import _catalog
+        children = {row['stage']: child for child, row in _catalog()['games'].items() if row['parent'] == 1061081}
+        records = user.get('first_pass', {})
+        return isinstance(records, dict) and all(stage in children and records.get(children[stage]) in (2, 3)
+                                                 for stage in stages)
+    if parent == 282911:
+        from .hero_enhance import _catalog, _cleared
+        levels = _catalog()['events'].get(parent, [])
+        return all(stage in levels and _cleared(user, stage) for stage in stages)
+    if parent == 0 and cfg['activity_id'] == 262003:
+        combat = _challenge_battle(user)
+        return combat is not None and all(stage in combat.story for stage in stages)
+    return False
+
+
+def _challenge_progress(user: dict, cfg: dict, grill: int = 0) -> int:
+    """预览条件取已保存的关卡、熟练度、首领分及累计收入, 烧烤难度只取本次成功结算."""
+    condition, params = cfg['condition'], cfg['additional_parameter']
+    if condition == 302 and params == [53100]:
+        queue = user.get('sp_hero_entrust')
+        earned = queue.get('earned', 0) if isinstance(queue, dict) else 0
+        return earned if type(earned) is int and 0 <= earned <= 2_000_000_000 else 0
+    if condition == 302 and params == [53101]:
+        from .sp_hero_challenge import _claimed_wreaths
+        saved = user.get('tasks', {})
+        return max(saved.get('202805', {}).get('progress', 0), _claimed_wreaths(saved))
+    if condition == 160004:
+        state = user.get('sp_hero_challenge')
+        return int(isinstance(state, dict) and params[0] in _as_list(state.get('cleared')))
+    if condition == 160006 and grill:
+        from .sp_hero_challenge import _rules
+        return int(_rules()['grills'][grill]['difficulty'] == params[0])
+    if condition in (160007, 160003):
+        combat = _challenge_battle(user)
+        if combat is None:
+            return 0
+        if condition == 160007:
+            return int(any(row['value'] >= params[0] for row in combat.training.values()))
+        return int(any(row['stage_id'] == params[0] and row['score'] >= params[1]
+                       for row in combat.boss['score_info_list']))
+    return 0
+
+
 def preview_task_pushes(user: dict, activities: list[dict]) -> list[tuple]:
-    """登录和日切时更新当日登录与累计提交记录, 下发全量列表."""
+    """登录和日切按成长、分期活动记录及任务提交历史恢复进度, 不反推战斗次数."""
     from .task_progress import advance_activity_task
     active = _active_rows(activities)
     for activity in active:
         for cfg in preview_task_catalog()['tasks'][activity]:
-            if cfg['condition'] in (1, 501):
-                saved = user.setdefault('tasks', {})
-                value = 1 if cfg['condition'] == 1 else _assignment_count(saved, cfg['additional_parameter'])
-                advance_activity_task(saved, cfg['id'], min(value, cfg['need']))
+            if cfg['condition'] == 1:
+                value = 1
+            elif cfg['condition'] in (2, 102, 218):
+                value = preview_growth_value(user, cfg)
+            elif cfg['condition'] in RECORD_CONDITIONS:
+                value = preview_record_value(user, cfg)
+            elif cfg['condition'] == 161009:
+                value = preview_reforge_chapter(user, cfg['additional_parameter'][0])
+            elif cfg['condition'] == 501:
+                value = _assignment_count(user.get('tasks', {}), cfg['additional_parameter'])
+            elif cfg['condition'] == 1013:
+                value = int(_all_stages_cleared(user, cfg))
+            elif activity == 212002 and cfg['condition'] == 19002:
+                from .india_nian import india_nian_seals
+                value = int(cfg['additional_parameter'][0] in india_nian_seals(user))
+            elif activity == 262003:
+                value = _challenge_progress(user, cfg)
+            else:
+                value = preview_activity_value(user, cfg)
+            if value > 0:
+                advance_activity_task(user.setdefault('tasks', {}), cfg['id'], min(value, cfg['need']))
     return _project(user, active)
 
 
+_SHARED_ADVANCE_ACTIVITIES = {
+    262001: (242241, 242242),
+    262003: (242243, 242244, 242245),
+    272001: (272241, 272242, 272243),
+    282001: (282241, 282242, 282243),
+    282002: (282244, 282245, 282246),
+}
+
+
 def _battle_increment(cfg: dict, common: dict, stage: int, clears: int, sweep: bool) -> int:
-    """按已验证的关卡、子活动和手动出战顺序匹配通关任务."""
+    """能力增幅复用关卡须匹配任务期次, 其余按单关、子活动和手动出战顺序匹配次数."""
     condition, params = cfg['condition'], cfg['additional_parameter']
     if condition == 402:
         # 150085 还要求联机助力, 单凭关卡编号不能判定.
-        if cfg['id'] != 150085 and (params == [0] or stage in params):
+        if params == [0]:
             return clears
-    elif condition in (403, 1013) and len(params) >= 2:
+        if (6040124 <= stage <= 6040126
+                and common.get('activity_id') not in _SHARED_ADVANCE_ACTIVITIES.get(cfg['activity_id'], ())):
+            return 0
+        if cfg['id'] != 150085 and stage in params:
+            return clears
+    elif condition == 407 and common.get('type') == 2 and params == [stage]:
+        return clears
+    elif condition == 403 and common.get('type') == 1006 and not sweep and len(params) >= 2:
         activities = params[0] if isinstance(params[0], list) else [params[0]]
         stages = params[1] if isinstance(params[1], list) else [params[1]]
         if common.get('activity_id') in activities and stage in stages:
@@ -133,9 +234,13 @@ def _battle_increment(cfg: dict, common: dict, stage: int, clears: int, sweep: b
 
 def preview_task_progress_pushes(before: dict, after: dict, activities: list[dict] | None = None,
                                  *, common=None, stage=0, clears=0, sweep=False,
-                                 order=0, submitted=False) -> list[tuple]:
-    """在业务副本上推进通关、订单和任务提交, 只返回本次可见变化."""
+                                 order=0, submitted=False, challenge=False, grill=0, battle=None,
+                                 training=False, reforge=0, command=0, cook_income=0, duel_win=0) -> list[tuple]:
+    """按本次结算推进参与次数、胜场和实领收入, 可恢复的条件读取同一副本的玩法记录."""
     from .task_progress import advance_activity_task
+    conditions = PREVIEW_COMMANDS.get(command, ())
+    if battle and clears > 0 and not sweep:
+        conditions = PREVIEW_BATTLES.get(common['type'], ())
     active = _active_rows(activities if activities is not None else build_available_activities())
     for activity in active:
         for cfg in preview_task_catalog()['tasks'][activity]:
@@ -144,8 +249,36 @@ def preview_task_progress_pushes(before: dict, after: dict, activities: list[dic
             if entry.get('complete_flag'):
                 continue
             current = entry.get('progress', 0)
-            if submitted and cfg['condition'] == 501:
+            condition = cfg['condition']
+            if condition == 50411 and command == 76010 and activity == 202002:
+                value = current + 1
+            elif condition == 54037 and duel_win and cfg['additional_parameter'] == [duel_win]:
+                value = current + 1
+            elif condition == 310102 and cook_income > 0 and cfg['additional_parameter'] == [54116]:
+                value = current + cook_income
+            elif condition == 170004 and command == 84222 and cfg['additional_parameter'] == [293361, 0]:
+                value = 1
+            elif condition in conditions:
+                value = preview_activity_value(after, cfg)
+            elif (condition == 2 and clears > 0) or (training and condition in (102, 218)):
+                value = preview_growth_value(after, cfg)
+            elif reforge and condition == 161009 and cfg['additional_parameter'] == [reforge]:
+                value = preview_reforge_chapter(after, reforge)
+            elif battle and clears > 0 and condition in RECORD_CONDITIONS:
+                value = preview_record_value(after, cfg, common['type'])
+            elif battle and clears > 0 and not sweep and condition in VICTORY_CONDITIONS:
+                value = current + int(preview_victory_matches(after, cfg, battle, stage))
+            elif submitted and cfg['condition'] == 501:
                 value = _assignment_count(saved, cfg['additional_parameter'])
+            elif cfg['condition'] == 1013 and clears > 0 and stage in cfg['additional_parameter'][1]:
+                value = int(_all_stages_cleared(after, cfg))
+            elif (activity == 212002 and cfg['condition'] == 19002 and clears > 0
+                  and common and common.get('type') == 64):
+                from .india_nian import india_nian_seals
+                value = int(cfg['additional_parameter'][0] in india_nian_seals(after))
+            elif activity == 262003 and cfg['condition'] in (302, 160003, 160004, 160006, 160007) and (
+                    challenge or submitted or common and common.get('type') == 66 and clears > 0):
+                value = _challenge_progress(after, cfg, grill)
             elif order and cfg['condition'] == 2235 and cfg['additional_parameter'] == [order]:
                 value = current + 1
             elif common and clears > 0:

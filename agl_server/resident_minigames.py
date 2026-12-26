@@ -46,6 +46,7 @@ def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: 
     from .affix_select import affix_select_catalog, affix_select_points
     from .resident_combat import tactical_stage_count
     from .spring_games import paper_cut_score
+    from .activity_matrix import activity_matrix_claim
     history, valid = point_reward_history(state['point_rewards'])
     if not valid:
         raise ValueError('积分领奖记录无效')
@@ -58,6 +59,7 @@ def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: 
     open_affix = None
     captures = None
     snowball = None
+    matrix_claims = []
     pairs = []
     for item in ids:
         cfg = index.get(item)
@@ -91,6 +93,9 @@ def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: 
             if activity not in snowball:
                 raise ValueError('团雪关卡未开放或成绩无效')
             score = snowball[activity]
+        elif 81431 <= activity <= 81436:
+            matrix, score = activity_matrix_claim(user, activity, item)
+            matrix_claims.append((matrix, item))
         elif cfg['need_item_id']:
             score = balances.get(cfg['need_item_id'], 0)
         elif activity in (PREHEAT, WELFARE):
@@ -126,6 +131,8 @@ def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: 
             raise ValueError('积分不足')
         pairs.extend(cfg['reward_item_list'])
     items = reward_pairs(user, pairs)
+    for matrix, item in matrix_claims:
+        matrix.setdefault('got_reward_list', []).append(item)
     history.extend(ids)
     return items
 

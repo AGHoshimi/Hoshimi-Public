@@ -160,5 +160,5 @@ def card_request(user: dict, command: int, request: dict) -> tuple:
             trade = peer, original, _changes(card_state(peer), original, now, True)
     pushes = _changes(state, before, now, command in (90056, 90060, 90062))
     if command == 90064 or response.get('reward_list'):
-        pushes.append((15009, inventory_currencies(build_currency_balances(updated))))
+        pushes.append((15009, inventory_currencies(build_currency_balances(updated), updated)))
     return response, pushes, updated, trade

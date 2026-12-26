@@ -255,7 +255,7 @@ def _end_turn(game: BloodCardDuel, stage: dict) -> tuple:
 
 
 def blood_duel_request(user: dict, current: BloodCardDuel | None, command: int, request: dict) -> tuple:
-    """执行一次会话操作, 首通和盖章胜场共用副本, 编码和写盘后提交."""
+    """结算时分别推进首通、盖章和预览胜场, 保持终局通知在最后并在写盘后结束对局."""
     response = {'result': 0}
     pushes = []
     if command == 68078:
@@ -316,6 +316,13 @@ def blood_duel_request(user: dict, current: BloodCardDuel | None, command: int, 
                     updated = deepcopy(user)
                 advance_activity_task(updated.setdefault('tasks', {}), _DUEL_STAMP, wins + 1)
                 pushes.insert(-1, (28001, task_data(updated)))
+        if won:
+            from .preview_task import preview_task_progress_pushes
+            candidate = updated if updated is not None else deepcopy(user)
+            changes = preview_task_progress_pushes(user, candidate, duel_win=_ACTIVITY)
+            if changes:
+                updated = candidate
+                pushes[-1:-1] = changes
         if pushes[-1][0] == 68071:
             game = None
     else:

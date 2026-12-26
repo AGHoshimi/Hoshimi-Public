@@ -189,7 +189,7 @@ def kagutsuchi_pushes(user: dict, activities: list, daily: bool = False) -> list
     page['activity_id'] = _ACTIVITY
     pushes = [(76001, page)]
     if daily and raw is None:
-        pushes.insert(0, (15009, inventory_currencies(build_currency_balances(user))))
+        pushes.insert(0, (15009, inventory_currencies(build_currency_balances(user), user)))
     return pushes
 
 

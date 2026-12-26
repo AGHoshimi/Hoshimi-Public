@@ -145,7 +145,7 @@ def validate_destroy_box_battle(user: dict, battle: dict) -> dict:
 
 
 def complete_destroy_box_battle(user: dict, battle: dict) -> None:
-    """胜利按原生编号 62 更新关卡最高分，失败不写入通关记录。"""
+    """胜利按原生编号 62 更新最高分, 特殊关仅为本局实际单人试用模板记分."""
     row = validate_destroy_box_battle(user, battle)
     report = battle.get('reported') or {}
     if report.get('result') != 1:
@@ -166,6 +166,12 @@ def complete_destroy_box_battle(user: dict, battle: dict) -> None:
     state = _record(user, row['main_activity_id'])
     key = str(row['id'])
     state['scores'][key] = max(state['scores'].get(key, 0), score)
+    if row['difficult'] == 9 and score:
+        heroes = [hero['hero_id'] for hero in battle['common']['hero_list'] if hero.get('hero_id')]
+        if len(heroes) == 1:
+            trials = state.setdefault('trial_scores', {}).setdefault(key, {})
+            trial = str(heroes[0])
+            trials[trial] = max(trials.get(trial, 0), score)
     battle['destroy_box_settlement'] = {'id': row['id'], 'settle_score': score}
 
 

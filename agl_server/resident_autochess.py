@@ -13,7 +13,7 @@ from .resident_autochess_catalog import chess_activity, ordinary_chess_pool, pro
 from .resident_autochess_props import purchase_prop
 from .resident_autochess_scene import initialize_scene
 
-AUTOCHESS_COMMANDS = {89102, 89104, 89108, 89116, 89118, 89120, 89122, 89126,
+AUTOCHESS_COMMANDS = {89102, 89104, 89106, 89108, 89116, 89118, 89120, 89122, 89126,
     89128, 89130, 89134, 89138, 89140, 89142, 89144, 89146, 89148, 89212}
 
 
@@ -283,7 +283,7 @@ def auto_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
     game = state['games'].get(str(game_type))
     if not game:
         raise ValueError('请先开始决斗王对局')
-    if command in (89102, 89104, 89118, 89120, 89122, 89130, 89134, 89140) and game['state'] != 1:
+    if command in (89102, 89104, 89106, 89118, 89120, 89122, 89130, 89134, 89140) and game['state'] != 1:
         raise ValueError('决斗王当前不是准备阶段')
     if command == 89102:
         item = next((r for r in game['shop_items'] if r['shop_unique_id'] == request['shop_unique_id']), None)
@@ -381,7 +381,14 @@ def auto_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
     if command == 89140:
         buy_all_chess(game)
         return {'result': 0}, [(89101, prepare_data(game))]
-    if command == 89134:
+    if command == 89106:
+        # 旧版按属性和技能两个键提交索引, 只消费当前已生成的选项.
+        rows = request.get('choose_list', [])
+        if len(rows) != 2 or {r['key'] for r in rows} != {1, 2} or any(r.get('value2') for r in rows):
+            raise ValueError('管理员强化选择无效')
+        indexes = {r['key']: r['value'] for r in rows}
+        request = dict(attr_index=indexes[1], buff_index=indexes[2])
+    if command in (89106, 89134):
         choose_manager_upgrade(game, request)
         return {'result': 0}, [(89101, prepare_data(game))]
     if command == 89138:
