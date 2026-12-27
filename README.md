@@ -384,5 +384,5 @@ python -B .\client_ext.py `
 
 ## 许可证说明
 
-本项目遵循 [LICENSE](LICENSE) 开源协议，第三方开源软件与引用声明见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。  
+本项目遵循 GNU Affero General Public License v3.0 开源协议, 全文见 [LICENSE](LICENSE), 第三方开源软件与引用声明见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。按 AGPL-3.0 第 13 条, 修改后以网络服务形式运行时需向用户提供对应源码。  
 游戏本体、美术素材、客户端程序及相关商标均归原版权方所有，本仓库仅供编程研究与技术学习交流。
