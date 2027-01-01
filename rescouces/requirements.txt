@@ -1,7 +1,6 @@
-# AGL_Server 核心服务端依赖说明
-# 服务端核心 (server.py / proto_bridge.py / auto_responder.py) 仅依赖 Python 3.10+ 64位 标准库。
-# tolua.dll 动态链接库通过 ctypes 直接调用，因此无需安装额外的第三方 Python 包即可启动运行。
-# 
-# 运行环境要求:
-# - Python >= 3.10 (必须为 64 位 x86_64 版本，以匹配 64 位 tolua.dll)
-# - Windows 10 / 11 / Server 2016+
+# AGL_Server Python 依赖.
+# 核心协议通过标准库 ctypes 调用匹配客户端的 tolua.dll.
+# 战棋、棋盘及黄金矿工等玩法需用 UnityPy 读取本机客户端 TextAsset.
+# 安装: python -m pip install -r rescouces/requirements.txt
+# 环境: Python 3.10+ 64 位 x86_64, Windows 10 / 11 / Server 2016+.
+UnityPy==1.25.3
