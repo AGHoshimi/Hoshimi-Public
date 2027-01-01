@@ -6,7 +6,10 @@ import time
 from .activity_data import build_available_activities
 from .gameplay_protocol import read_client_data
 from .matrix_records import valid_matrix_record
-from .matrix_adventure import adventure_initial, adventure_phase, adventure_shop, adventure_stock, take_adventure_reward
+from .matrix_adventure import (
+    adventure_initial, adventure_phase, adventure_shop, adventure_stock, confirm_adventure,
+    finish_adventure, take_adventure_reward,
+)
 from .matrix_shop import matrix_shop_items
 
 
@@ -39,7 +42,19 @@ def _catalog() -> dict:
             local row=activities[id]
             local group=row.event_template_id
             local game={id=id,heroes=row.hero_standard_system_id_list,tiers={},events={},
+                requirements=setmetatable({},{json_array=true}),requirementsKnown=true,
                 initial=row.init_effect_template_id,group=group,affixes=setmetatable({},{json_array=true})}
+            for _,condition in ipairs(type(row.pre_condition_args)=='table' and row.pre_condition_args or {}) do
+                local args=condition[2]
+                local previous=type(args)=='table' and activities[args[1]]
+                local last
+                if previous then for _,key in ipairs(tiers.all) do
+                    if tiers[key].template_id==previous.tier_template_id then last=tiers[key] end
+                end end
+                if condition[1]~=50105 or not last or #args~=3 or last.tier~=args[2] or last.level~=args[3] then
+                    game.requirementsKnown=false
+                else table.insert(game.requirements,args[1]) end
+            end
             for _,key in ipairs(game.heroes) do
                 if standards[key] then result.standards[tostring(key)]=standards[key].hero_id end
             end
@@ -340,14 +355,18 @@ def strategy_matrix_pages(state: dict) -> list:
 
 
 def _start_strategy_matrix(user: dict, activity: int, request: dict) -> dict:
-    """开局沿用历史成绩并建立第一张分支地图."""
+    """核对前置模式终层通关记录, 沿用历史成绩并建立第一张分支地图."""
     rules = _catalog()
     game = rules['games'].get(activity)
-    if not game:
+    if not game or not game['requirementsKnown']:
         raise ValueError('策略多维未开放')
     states = user.setdefault('strategy_matrix', {})
     if not isinstance(states, dict):
         raise ValueError('策略多维存档无效')
+    for previous in game['requirements']:
+        cleared = states.get(str(previous))
+        if not _page(previous, cleared) or not cleared['matrix']['best_performance']['success_times']:
+            raise ValueError('策略多维前置模式未通关')
     current = states.get(str(activity))
     if str(activity) in states:
         matrix = current.get('matrix') if isinstance(current, dict) else None
@@ -393,23 +412,17 @@ def strategy_matrix_request(user: dict, command: int, request: dict) -> tuple:
     if activity not in _open_ids(build_available_activities()) or not _page(activity, state):
         raise ValueError('策略多维未开放或存档无效')
     matrix = state['matrix']
-    if command == 29010 and matrix['game_state'] == 2:
+    if command in (29010, 29024) and matrix['game_state'] == 2:
         game = _catalog()['games'][activity]
         progress = matrix['progress'] = _restore_start(game, matrix['progress'])
+        if command == 29024:
+            end = finish_adventure(state, activity=False, cleared=False)
+            return {'result': 0, 'progress': progress}, [(29005, {'end_info': end})], []
         _advance(game, progress, request.get('params', []))
         if not _page(activity, state):
             raise ValueError('策略多维地图无效')
         return {'result': 0, 'progress': progress}, [], []
-    if command == 29024 and matrix['game_state'] == 2:
-        state.pop('run_history_incomplete', None)
-        end = dict(activity_id=activity, clear_time=0, point=0, success_times=0, item_list=[])
-        state.pop('pending_battle', None)
-        state['end_info'] = end
-        matrix['game_state'] = 4
-        return {'result': 0, 'progress': matrix['progress']}, [(29005, {'end_info': end})], []
     if command == 29020 and matrix['game_state'] in (3, 4):
-        state.pop('run_history_incomplete', None)
-        matrix['game_state'] = 1
-        del matrix['progress'], state['end_info']
+        confirm_adventure(state, matrix)
         return {'result': 0}, [], []
     raise ValueError('策略多维对局状态无效')

@@ -8,6 +8,14 @@ from .hero_preferences import hero_info_data
 from .loadout_storage import servant_data
 
 
+def restore_hero_templates(data: dict) -> None:
+    """为旧路线已有角色回填缺失模板, 显式冲突留给开战校验处理."""
+    from .polyhedron_game import config_row
+    for hero in data.get('game', {}).get('progress', {}).get('hero_list') or []:
+        if hero.get('template_id', 0) == 0:
+            hero['template_id'] = config_row('heroes', hero['hero_id'])['standard_id']
+
+
 def sync_unlocked_heroes(user: dict, data: dict) -> dict:
     """补入账号新获得且有多维模板的角色，保留局内解锁与独立神格选择。"""
     from .polyhedron_game import polyhedron_catalog

@@ -302,9 +302,16 @@ def _lone_wolf(data: dict) -> bool:
     return False
 
 
+def _stage_has_special_gate(stage_id: int) -> bool:
+    """按已核实的 MatrixNew 地图范围判断是否存在编号 4 的隐藏门."""
+    group, tail = divmod(stage_id, 1000)
+    return stage_id == 3035199 or (3035 <= group <= 3037 and (
+        105 <= tail <= 112 or 205 <= tail <= 208))
+
+
 def _gate_events(tier: dict, gates: list[dict], no_recruit: bool = False,
                  data: dict | None = None) -> list[dict]:
-    """按章节给 2/2/3 扇普通门；异常节点是额外独立紫色门，不占普通门名额。"""
+    """按章节生成普通门, 仅在当前地图存在隐藏门时追加异常节点."""
     if tier['level'] == BOSS_CHAPTER_LEVELS[int(tier['tier'])]:
         chapter = int(tier['tier'])
         event_type = 7 if chapter == 3 else 6
@@ -342,8 +349,11 @@ def _gate_events(tier: dict, gates: list[dict], no_recruit: bool = False,
                 chosen[slot] = random.choice(elite_choices)
                 break
     special = None
-    # 1-1 和 BOSS 节点本身不生成特殊门；其余节点按基础概率生成。
+    # 隐藏门属于当前场景, 不由将要进入的层或事件类型决定.
     allow_special = not (int(tier['tier']) == 1 and int(tier['level']) == 1)
+    if data is not None:
+        stage = data.get('game', {}).get('progress', {}).get('stage') or {}
+        allow_special = allow_special and _stage_has_special_gate(int(stage.get('stage_id') or 0))
     if allow_special and chosen and random.random() < min(1.0, SPECIAL_GATE_CHANCE + (
             max(0, effect_value(data, 4)) / 1000 if data is not None else 0)):
         # settings22 按章节给特殊事件权重；官服异常节点是额外 index=4
@@ -426,6 +436,18 @@ def _boss_normal_choices(data: dict, exclude_category: int = 0) -> tuple[list[di
             return choices, category
     choices = _artifact_choices(data, 0, exclusive=False)
     return choices, 0
+
+
+def _migrate_unreachable_special_gate(data: dict) -> None:
+    """清理旧路线中当前地图无法显示的异常门, 保留其他门的身份和顺序."""
+    stage = data.get('game', {}).get('progress', {}).get('stage') or {}
+    stage_id = int(stage.get('stage_id') or 0)
+    if stage_id <= 0 or _stage_has_special_gate(stage_id):
+        return
+    gates = stage.get('gate_list') or []
+    stage['gate_list'] = [gate for gate in gates if not (
+        int(gate.get('index') or 0) == 4 and
+        _event_type_of_id(int(gate.get('event', {}).get('id') or 0)) in SPECIAL_GATE_TYPES)]
 
 
 def _migrate_single_boss_gate(data: dict) -> None:
@@ -564,7 +586,10 @@ def _migrate_recruit_stage(data: dict) -> None:
 
 
 def normalize_data(data: dict) -> dict:
-    """按客户端 SC 描述补齐必填值和空列表，使存档与推送具有相同结构。"""
+    """恢复旧路线模板并按协议补齐必填值和空列表, 保留合法已存字段."""
+    from .polyhedron_heroes import restore_hero_templates
+    restore_hero_templates(data)
+    _migrate_unreachable_special_gate(data)
     _migrate_single_boss_gate(data)
     _migrate_special_heal_reward(data)
     _migrate_upgrade_reward(data)
@@ -721,9 +746,10 @@ def _special_robot_health(report: dict | None, progress: dict) -> dict | None:
     """只读取已知 NPC 在角色列表中的生命字段，不猜测未知字段的结构。"""
     for row in ((report or {}).get('info') or {}).get('characters') or []:
         identifier = int(row.get('1') or 0)
-        maximum = int(row.get('3') or 0)
-        current = int(row.get('2') or 0)
-        if identifier in SPECIAL_ROBOT_IDS and maximum > 0 and 0 <= current <= maximum:
+        maximum = row.get('3')
+        current = row.get('2')
+        if (identifier in SPECIAL_ROBOT_IDS and type(maximum) is int and type(current) is int
+                and maximum > 0 and 0 <= current <= maximum):
             return {'id': identifier, 'current': current, 'max': maximum,
                     'ratio_permille': current * 1000 // maximum}
     return None
@@ -731,10 +757,10 @@ def _special_robot_health(report: dict | None, progress: dict) -> dict | None:
 
 def _a02_reward_values(robot: dict | None) -> tuple[int, int, int | None]:
     """A-02 奖励：金币满 600 每掉 1% 减 10；回血满 60% 每掉 1% 减 1%。"""
-    if not robot:
+    if (not robot or type(robot.get('max')) is not int or type(robot.get('current')) is not int
+            or robot['max'] <= 0 or not 0 <= robot['current'] <= robot['max']):
         raise ValueError('A-02 战报缺少可确认的 NPC 生命，不能计算奖励')
-    maximum = max(1, int(robot.get('max') or 0))
-    current = max(0, min(maximum, int(robot.get('current') or 0)))
+    maximum, current = robot['max'], robot['current']
     health_percent = current * 100 // maximum
     lost_percent = max(0, 100 - health_percent)
     return max(0, 600 - 10 * lost_percent), max(0, 60 - lost_percent), health_percent
@@ -813,7 +839,7 @@ def _apply_hero_battle_stats(progress: dict, report: dict) -> None:
             continue
         identifier = int(character.get('1') or 0)
         maximum = int(character.get('3') or 0)
-        if identifier <= 0 or maximum <= 0:
+        if identifier <= 0 or maximum <= 0 or '2' not in character:
             continue
         hero = next((h for h in progress.get('hero_list') or []
                      if int(h.get('hero_id') or 0) == identifier), None)
@@ -839,9 +865,10 @@ def _previous_tier(tier_id: int) -> dict | None:
 
 def _restore_special_gate(data: dict, user: dict, legacy: bool = False) -> bool:
     """特殊关结束回到进入前的节点，保留原来的普通门，不把层数推进到下一关。"""
-    saved = user.pop(SPECIAL_RETURN_KEY, None)
+    saved = user.get(SPECIAL_RETURN_KEY)
     if saved and saved.get('serial') != user.get('polyhedron_run_serial', 0):
         raise ValueError('多维特殊房间返回点属于旧路线')
+    user.pop(SPECIAL_RETURN_KEY, None)
     if not saved:
         if not legacy:
             return False
@@ -990,13 +1017,7 @@ def make_rewards(data: dict, user: dict | None = None,
         required = 'battle_ms' if mode == 'time' else 'kills'
         if mode != 'a02' and (type(result_info.get(required)) is not int or result_info[required] < 0):
             raise ValueError('多维特殊挑战缺少有效战绩，不能计算奖励')
-        kills = max(0, min(60, int(result_info.get('kills') or 0)))
-        waves = min(10, kills // 6)
-        battle_ms = max(0, int(result_info.get('battle_ms') or 0))
-        remaining = max(0, min(60, 60 - battle_ms // 1000))
-        elapsed = 60 - remaining
         robot = result_info.get('robot_health') or {}
-        ratio = max(0, min(1000, int(robot.get('ratio_permille') or 0))) if robot else None
         coin_reward = int(str(event_id)[-1]) in (1, 3)
         if mode == 'a02':
             # 保护 A-02：金币满值 600，A-02 每掉 1% 扣 10；
@@ -1009,6 +1030,8 @@ def make_rewards(data: dict, user: dict | None = None,
                 # 旧写法 class=4/effect203 会被客户端固定显示成“医疗包 25%”。
                 choices = [{'class': 7, 'params': [heal_percent * 10]}]
         elif mode == 'time':
+            remaining = max(0, 60 - result_info['battle_ms'] // 1000)
+            elapsed = 60 - remaining
             # 一波 7 只、1 分钟计时：按剩余时间给，0:55 → 450 金币。
             if coin_reward:
                 amount = max(100, min(600, 600 - 30 * elapsed))
@@ -1017,6 +1040,8 @@ def make_rewards(data: dict, user: dict | None = None,
                 heal_percent = min(58, (58 * remaining + 30) // 60)
                 choices = [{'class': 7, 'params': [heal_percent * 10]}]
         else:
+            kills = min(60, result_info['kills'])
+            waves = kills // 6
             # 十波 60 只击杀挑战：按完整波次/击杀数结算。
             if coin_reward:
                 amount = max(100, 600 - (10 - waves) * 50)
@@ -1055,6 +1080,8 @@ def polyhedron_end(user: dict, data: dict, success: bool) -> None:
     # 官服 point 公式尚未拆出：同为 N=3 的两次 1-3 分别为 205370/207480。
     # 保留旧近似仅用于本地兼容，不能把它当成官服公式。
     value = completed*75000*multiplier//1000
+    from .polyhedron_conditions import record_end
+    record_end(user, data, success, value)
     user['polyhedron_settlement'] = {'point': value, 'decision_exp': decision_exp, 'terminal_exp': terminal_exp}
     if value > 0 and data.get('activity_id') == 4407302:
         leader = str(data['game']['start_info']['leader']['hero_id'])
@@ -1072,10 +1099,29 @@ def polyhedron_end(user: dict, data: dict, success: bool) -> None:
         grant_rewards(user, [{'id': 45, 'num': decision_exp}, {'id': 46, 'num': terminal_exp}])
 
 
+def _validate_polyhedron_report(report: dict) -> None:
+    """先检查战报容器和角色统计, 将可预期的坏数据转为业务错误."""
+    if not isinstance(report, dict) or type(report.get('result')) is not int or report['result'] not in (1, 2, 3):
+        raise ValueError('多维战报结果无效')
+    info = report.get('info')
+    if not isinstance(info, dict):
+        raise ValueError('多维战报统计无效')
+    characters = info.get('characters', [])
+    if not isinstance(characters, list) or any(not isinstance(row, dict) for row in characters):
+        raise ValueError('多维战报角色列表无效')
+    for row in characters:
+        for field in ('1', '2', '3', '4'):
+            if field in row and (type(row[field]) is not int or row[field] < 0):
+                raise ValueError('多维战报角色统计无效')
+        if row.get('3', 0) > 0 and row.get('2', 0) > row['3']:
+            raise ValueError('多维战报角色生命无效')
+
+
 def settle_polyhedron(user: dict, battle: dict) -> None:
-    """真实战斗结果更新局内剩余生命和保存点，重复结算由战斗会话拦截。"""
+    """校验成功后更新局内生命和保存点, 重复结算由战斗会话拦截."""
     data = polyhedron_data(user)
     progress = data['game']['progress']
+    before_coins = coin_value(progress)
     report = battle['reported']
     event_id = int(progress['event'].get('id') or 0)
     prep_room = (int(battle['common'].get('dest') or 0) == 3035199
@@ -1084,18 +1130,22 @@ def settle_polyhedron(user: dict, battle: dict) -> None:
         # 3035199 没有敌人，客户端可能只上报 54032 完成整备房间，不带战斗战果。
         report = {'result': 1, 'info': {}}
         battle['reported'] = report
+    _validate_polyhedron_report(report)
+    event_row = config_row('events', event_id)
+    special_result = None
+    if report['result'] == 1 and event_row['event_type'] in SPECIAL_GATE_TYPES:
+        info = report['info']
+        special_result = {'kills': info.get('11'), 'battle_ms': info.get('2'),
+                          'robot_health': _special_robot_health(report, progress)}
+        mode = _special_mode(event_id)
+        if mode == 'a02':
+            _a02_reward_values(special_result['robot_health'])
+        else:
+            required = 'battle_ms' if mode == 'time' else 'kills'
+            if type(special_result[required]) is not int or special_result[required] < 0:
+                raise ValueError('多维特殊挑战缺少有效战绩, 不能计算奖励')
     _apply_hero_battle_stats(progress, report)
     if report['result'] == 1:
-        event_id = int(progress['event'].get('id') or 0)
-        event_row = next((e for e in polyhedron_catalog()['events'] if int(e['id']) == event_id), None)
-        special_result = None
-        if event_row and int(event_row['event_type']) in SPECIAL_GATE_TYPES:
-            # native 战报字段 11 是已击退敌人数；1 分钟挑战最多 10 波 × 6 只。
-            info = report.get('info') or {}
-            robot = _special_robot_health(report, progress)
-            special_result = {'kills': info.get('11'),
-                              'battle_ms': info.get('2'),
-                              'robot_health': robot}
         if event_row and int(event_row['event_type']) == 2:
             # 战斗考验胜利后生成招募奖励；付费/免费保留已选奖励，未选择则开门离开。
             stage = progress['stage']
@@ -1109,6 +1159,8 @@ def settle_polyhedron(user: dict, battle: dict) -> None:
             elif not recruit:
                 stage['reward'] = {'round': 0, 'item_list': []}
                 open_gates(data)
+            from .polyhedron_conditions import record_battle
+            record_battle(user, data, battle, before_coins)
             user['polyhedron'] = normalize_data(data)
             return
         # “每关结束”类终端：key27 回血、key26 额外金币，异常节点也算一次结束。
@@ -1132,6 +1184,8 @@ def settle_polyhedron(user: dict, battle: dict) -> None:
             make_rewards(data, user, special_result)
     elif report['result'] == 2:
         polyhedron_end(user, data, False)
+    from .polyhedron_conditions import record_battle
+    record_battle(user, data, battle, before_coins)
     user['polyhedron'] = normalize_data(data)
 
 
@@ -1139,6 +1193,7 @@ def polyhedron_request(user: dict, command: int, request: dict) -> dict:
     """执行开局、选奖励、选门、换队和成长选择，状态先推送再返回请求结果。"""
     data = polyhedron_data(user)
     game, progress = data['game'], data['game']['progress']
+    before_coins = coin_value(progress)
     if command == 18010:
         if game['state'] == 2:
             raise ValueError('已有进行中的多维路线')
@@ -1153,6 +1208,9 @@ def polyhedron_request(user: dict, command: int, request: dict) -> dict:
             raise ValueError('多维信标重复')
         if not set(request['beacon_id_list']) <= set(data['beacon_id_list']):
             raise ValueError('多维信标未解锁')
+        from .polyhedron_conditions import validate_beacons, validate_terminal
+        validate_terminal(user, data['terminal']['upgrade_id_list'])
+        validate_beacons(data, request['beacon_id_list'])
         from .polyhedron_heroes import leader_snapshot
         astrolabes = next(h['astrolabe_id_list'] for h in data['unlocked_hero_list'] if h['hero_id'] == heroes[0])
         leader = leader_snapshot(user, heroes[0], astrolabes)
@@ -1206,21 +1264,17 @@ def polyhedron_request(user: dict, command: int, request: dict) -> dict:
         row['astrolabe_id_list'] = list(ids)
     elif command == 18032:
         ids = request['upgrade_id_list']
-        if len(set(ids)) != len(ids):
-            raise ValueError('多维天赋重复')
-        rows = [config_row('terminal', i) for i in ids]
-        levels = polyhedron_catalog()['terminal_levels']
-        level = max((c for c in levels if c['exp'] <= build_currency_balances(user)[46]), key=lambda c: c['id'])
-        if sum(c['cost'] for c in rows) > level['point'] or any(c['need_level'] > level['id'] for c in rows):
-            raise ValueError('多维天赋点或等级不足')
-        if any(0 not in c['pre_id_list'] and not set(c['pre_id_list']) & set(ids) for c in rows):
-            raise ValueError('多维天赋前置条件不足')
+        from .polyhedron_conditions import validate_terminal
+        validate_terminal(user, ids)
         data['terminal']['upgrade_id_list'] = list(ids)
     elif command in (66034, 66036):
         if command == 66034:
             item = request['beacon_id'];config_row('beacons', item)
             if item in data['beacon_id_list']:
                 raise ValueError('信标已解锁')
+            from .polyhedron_conditions import beacon_condition_met
+            if not beacon_condition_met(user, data, config_row('beacons', item)):
+                raise ValueError('多维信标条件未达成或历史记录不足')
             data['beacon_id_list'].append(item)
         else:
             item = request['hero_id'];config_row('heroes', item)
@@ -1471,5 +1525,7 @@ def polyhedron_request(user: dict, command: int, request: dict) -> dict:
             progress['cooperate_unique_skill_id'] = request['cooperate_unique_skill_id']
         else:
             raise ValueError('当前多维节点没有对应操作')
+    from .polyhedron_conditions import record_command
+    record_command(user, data, command, request, before_coins)
     user['polyhedron'] = normalize_data(data)
     return {'result': 0}

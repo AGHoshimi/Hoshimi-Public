@@ -177,8 +177,42 @@ def _increase(row: dict, key: str, amount: int) -> int:
     previous = row.get(key, 0)
     if type(previous) is not int or previous < 0 or amount < 0 or previous + amount >= 1 << 32:
         raise ValueError('多维计数无效')
-    row[key] = previous + amount
-    return row[key]
+    if amount:
+        row[key] = previous + amount
+    return previous + amount
+
+
+def finish_adventure(state: dict, *, activity: bool, cleared: bool) -> dict:
+    """通关和放弃都展示本局战绩, 只有通关才累计积分和次数, 缺失历史时保留最快纪录."""
+    matrix = state if activity else state['matrix']
+    best = state if activity else matrix['best_performance']
+    seconds = _increase(state, 'run_seconds', 0)
+    score = _increase(state, 'run_score', 0) if activity else 0
+    count = _increase(best, 'success_times', int(cleared))
+    previous = best.get('min_clear_time', 0)
+    if type(previous) is not int or not 0 <= previous < 1 << 32:
+        raise ValueError('多维最短用时无效')
+    if cleared:
+        if score:
+            _increase(state, 'point', score)
+        if state.get('run_history_incomplete') is not True:
+            best['min_clear_time'] = min(previous, seconds) if previous else seconds
+    end = dict(activity_id=state['activity_id'], item_list=[], clear_time=seconds, point=score, success_times=count)
+    if 'min_clear_time' in best:
+        end['min_clear_time'] = best['min_clear_time']
+    state.pop('pending_battle', None)
+    state.pop('run_history_incomplete', None)
+    matrix['game_state'] = 3 if cleared else 4
+    state['end_info'] = end
+    return end
+
+
+def confirm_adventure(state: dict, matrix: dict) -> None:
+    """确认终局后清理本局数据, 保留活动成绩与领奖记录."""
+    matrix['game_state'] = 1
+    del matrix['progress'], state['end_info']
+    for key in ('run_score', 'run_seconds', 'pending_battle', 'run_history_incomplete'):
+        state.pop(key, None)
 
 
 def settle_adventure_battle(user: dict, battle: dict, result: int, info: dict) -> list:
@@ -194,33 +228,17 @@ def settle_adventure_battle(user: dict, battle: dict, result: int, info: dict) -
     duration = info.get('2', 0)
     if type(duration) is not int or not 0 <= duration < 1 << 32:
         raise ValueError('多维战斗用时无效')
-    seconds = _increase(state, 'run_seconds', duration // 1000)
+    _increase(state, 'run_seconds', duration // 1000)
     if kind == 5:
         _increase(_coins(progress), 'stackable_item_num', _catalog()['pools'][str(group)]['coins'])
     choices = _choices(progress, standards, group, kind, floor['level']) if kind in (1, 2) else []
     if common['type'] == 31:
         from .activity_matrix import activity_matrix_score, enter_activity_floor
-        matrix, best = state, state
-        score = _increase(state, 'run_score', activity_matrix_score(progress, floor))
+        _increase(state, 'run_score', activity_matrix_score(progress, floor))
     else:
         from .strategy_matrix import advance_strategy_floor
-        matrix = state['matrix']
-        best = matrix['best_performance']
-        score = 0
     if not floor['next']:
-        matrix['game_state'] = 3
-        count = _increase(best, 'success_times', 1)
-        if score:
-            _increase(state, 'point', score)
-        previous = best.get('min_clear_time', 0)
-        if type(previous) is not int or not 0 <= previous < 1 << 32:
-            raise ValueError('多维最短用时无效')
-        if state.pop('run_history_incomplete', False) is not True:
-            best['min_clear_time'] = min(previous, seconds) if previous else seconds
-        state['end_info'] = dict(activity_id=common['activity_id'], item_list=[], clear_time=seconds, point=score,
-                                 success_times=count)
-        if 'min_clear_time' in best:
-            state['end_info']['min_clear_time'] = best['min_clear_time']
+        finish_adventure(state, activity=common['type'] == 31, cleared=True)
     elif choices:
         progress['phase'] = adventure_phase(3, items=choices)
     elif common['type'] == 31:

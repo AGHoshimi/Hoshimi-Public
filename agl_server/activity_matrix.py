@@ -6,7 +6,10 @@ import time
 from .activity_data import build_available_activities
 from .gameplay_protocol import read_client_data
 from .matrix_records import valid_matrix_record
-from .matrix_adventure import adventure_initial, adventure_phase, adventure_shop, adventure_stock, take_adventure_reward
+from .matrix_adventure import (
+    adventure_initial, adventure_phase, adventure_shop, adventure_stock, confirm_adventure,
+    finish_adventure, take_adventure_reward,
+)
 from .matrix_shop import matrix_shop_items
 
 
@@ -41,7 +44,8 @@ def _catalog() -> dict:
         for _,id in ipairs(activities[main].sub_activity_list) do
             local cfg=matrix[id]
             if cfg and cfg.activity_id==id and activities[main].activity_template==138 and activities[id].activity_template==143 then
-                local child={id=id,initial=cfg.init_effect_template_id,heroes={},rewards=rewards[id],affixes=setmetatable({},{json_array=true})}
+                local child={id=id,initial=cfg.init_effect_template_id,previous=cfg.preconditions,
+                    heroes={},rewards=rewards[id],affixes=setmetatable({},{json_array=true})}
                 for _,key in ipairs(cfg.custom_affix) do
                     if affixes[key] then
                         table.insert(child.affixes,key)
@@ -66,9 +70,12 @@ def _catalog() -> dict:
         local events=require('ActivityMatrixEventTemplateCfg')
         local chances=require('MatrixChanceCfg').get_id_list_by_title_id
         local options=require('MatrixChanceCfg')
+        -- 只有文案明确为离开的八个选项没有收益, 免费选项仍可能发奖.
+        local exits={[2004]=true,[3004]=true,[5002]=true,[6002]=true,
+            [2014]=true,[3014]=true,[5012]=true,[6012]=true}
         for _,key in ipairs(options.all) do
             local option=options[key]
-            if option.toll==0 then result.freeOptions[tostring(key)]=option.title_id end
+            if option.toll==0 and exits[key] then result.freeOptions[tostring(key)]=option.title_id end
         end
         local baseEvents=require('MatrixEventCfg')
         local stages=require('BattleActivityMatrixCfg')
@@ -351,12 +358,17 @@ def activity_matrix_pages(state: dict) -> list:
 
 
 def _start_activity_matrix(user: dict, request: dict) -> tuple[dict, list, list]:
-    """校验活动多维开局队伍并创建可恢复的初始局面."""
+    """校验前一剧场的真实通关记录与开局队伍, 创建可恢复的初始局面."""
     activity = request.get('activity_id')
     child = _active_child(activity)
     states = user.get('activity_matrix', {})
     if not isinstance(states, dict):
         raise ValueError('活动多维存档无效')
+    if child['previous']:
+        previous = next((row for row in _catalog()['children'] if row['id'] == child['previous']), None)
+        cleared = states.get(str(child['previous']))
+        if not previous or not _page(previous, cleared) or not cleared['success_times']:
+            raise ValueError('活动多维前置剧场未通关')
     current = states.get(str(activity))
     if str(activity) in states:
         page = _page(child, current)
@@ -415,12 +427,8 @@ def activity_matrix_request(user: dict, command: int, req: dict) -> tuple:
         if not _page(child, state):
             raise ValueError('活动多维进度无效')
         return {'result': 0, 'progress': state['progress']}, [], []
-    state.pop('run_history_incomplete', None)
     if command == 26024:
-        end = dict(activity_id=activity, clear_time=0, point=0, success_times=0, item_list=[])
-        state.pop('pending_battle', None)
-        state.update(game_state=4, end_info=end)
+        end = finish_adventure(state, activity=True, cleared=False)
         return {'result': 0, 'progress': state['progress']}, [(26005, {'end_info': end})], []
-    state['game_state'] = 1
-    del state['progress'], state['end_info']
+    confirm_adventure(state, state)
     return {'result': 0}, [], []

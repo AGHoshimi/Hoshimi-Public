@@ -616,6 +616,7 @@ def challenge_pushes(user: dict) -> list[tuple]:
     """初始化挑战页面, 恢复深阱状态及旧版战棋进度."""
     from .abyss import abyss_data
     from .legacy_warchess import legacy_chess_page
+    from .polyhedron_conditions import condition_history
     c = challenge_catalog()
     mythic = mythic_pushes(user)
     if not mythic:
@@ -630,6 +631,7 @@ def challenge_pushes(user: dict) -> list[tuple]:
         (55001, abyss_data(user)),
         (75009, core_data(user)),
         (18001, polyhedron_data(user)),
+        (51001, condition_history(user, polyhedron_data(user))),
         *([(18005, {'end_info': user['polyhedron_settlement']})]
           if user.get('polyhedron', {}).get('game', {}).get('state') == 3 and user.get('polyhedron_settlement') else []),
         (49001, legacy_chess_page(user, c['chess'])),

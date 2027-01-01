@@ -8,6 +8,7 @@ from .currency_data import build_currency_balances
 from .gameplay_protocol import read_client_data
 from .matrix_records import apply_matrix_report, valid_matrix_record, validate_matrix_team
 from .matrix_shop import equip_matrix_item, equip_matrix_purchase, matrix_shop_items
+from .matrix_adventure import adventure_phase
 
 
 @lru_cache(maxsize=1)
@@ -249,21 +250,26 @@ def _empty_progress(record: dict) -> bool:
 
 
 def _saved_state(user: dict) -> dict | None:
-    """兼容直接保存的 48003 终端和准备页, 读取时不修改账号."""
+    """兼容旧终端、准备页及缺失阶段子结构的旧档, 读取时不修改来源."""
     state = user.get('matrix_legacy', {})
     if not isinstance(state, dict):
         return None
-    if 'terminal' not in state:
-        return state
-    state = state.copy()
-    terminal = state.pop('terminal')
-    if not valid_matrix_record('p48_pb', 'matrix_terminal_net_rec', terminal):
-        return None
-    state.setdefault('gift_list', terminal.get('gift_list', []))
+    if 'terminal' in state:
+        state = state.copy()
+        terminal = state.pop('terminal')
+        if not valid_matrix_record('p48_pb', 'matrix_terminal_net_rec', terminal):
+            return None
+        state.setdefault('gift_list', terminal.get('gift_list', []))
     progress = state.get('current_progress')
     if (state.get('game_state') == 1 and valid_matrix_record('p48_pb', 'matrix_progress_net_rec', progress)
             and _empty_progress(progress)):
+        state = dict(state)
         del state['current_progress']
+    elif isinstance(progress, dict):
+        phase = progress.get('phase')
+        if isinstance(phase, dict) and ('event' not in phase or 'reward' not in phase):
+            restored = {**adventure_phase(phase.get('phase_id', 0)), **phase}
+            state = dict(state, current_progress=dict(progress, phase=restored))
     return state
 
 
@@ -316,7 +322,7 @@ def _enter_floor(progress: dict, tier: int) -> None:
                if ids['targets'].get(event) or event in ids['shops']]
     if not choices:
         raise ValueError('旧版多维层级没有可用关卡')
-    progress.update(tier_id=tier, phase=dict(phase_id=1, event_id_list=choices))
+    progress.update(tier_id=tier, phase=dict(**adventure_phase(1), event_id_list=choices))
 
 
 def _reward_choices(progress: dict, kind: int, refresh: int = 0) -> list:
@@ -391,9 +397,30 @@ def _counter(state: dict, key: str, increase: int = 0) -> int:
     return value + increase
 
 
+def _restore_clear_counts(state: dict) -> None:
+    """合并旧档分难度计数与累计值, 结算页的次数已包含本局, 只取较大值."""
+    if state.get('game_state') in (3, 4):
+        level = state['current_progress']['difficulty']['difficulty']
+        key = f'clears_{level}'
+        end = state['end_info']
+        state[key] = max(_counter(state, key), _counter(end, 'difficulty_complete_times'))
+        best = _counter(end, 'min_clear_time')
+        time_key = f'best_seconds_{level}'
+        previous = _counter(state, time_key)
+        if best and (not previous or best < previous):
+            state[time_key] = best
+    hard = max(_counter(state, 'clears_2'), _counter(state, 'hard_success_times'))
+    total = _counter(state, 'clears_1', hard + _counter(state, 'clears_3'))
+    if hard:
+        state['clears_2'] = state['hard_success_times'] = hard
+    if total:
+        state['success_times'] = max(total, _counter(state, 'success_times'))
+
+
 def _finish_run(state: dict, cleared: bool) -> None:
     """按难度保存通关次数, 仅完整通关更新最快时间和单局最高分队伍."""
     level = state['current_progress']['difficulty']['difficulty']
+    _restore_clear_counts(state)
     count_key, time_key = f'clears_{level}', f'best_seconds_{level}'
     count, best = _counter(state, count_key, int(cleared)), _counter(state, time_key)
     seconds = _counter(state, 'run_seconds')
@@ -410,6 +437,7 @@ def _finish_run(state: dict, cleared: bool) -> None:
         if level == 2:
             state['hard_success_times'] = _counter(state, 'hard_success_times', 1)
     state.pop('pending_battle', None)
+    state.pop('run_history_incomplete', None)
     state['game_state'] = 3 if cleared else 4
     state['end_info'] = dict(clear_time=seconds, difficulty_complete_times=count, score=_counter(state, 'run_score'))
     if best:
@@ -442,7 +470,7 @@ def settle_legacy_matrix_battle(user: dict, battle: dict, result: int, info: dic
     if not floor['next']:
         _finish_run(state, True)
     elif choices:
-        progress['phase'] = dict(phase_id=3, reward=dict(matrix_item_id_list=choices))
+        progress['phase'] = adventure_phase(3, items=choices)
     else:
         _enter_floor(progress, floor['next'])
     pages = _run_pages(state)
@@ -464,15 +492,14 @@ def _select_event(progress: dict, params: list) -> None:
         raise ValueError('旧版多维事件选择无效')
     ids = _run_ids()
     if params[0] in ids['shops']:
-        event = dict(event_id=params[0], params=_shop_stock(progress, 0))
-        progress['phase'] = dict(phase_id=2, event=event)
+        progress['phase'] = adventure_phase(2, params[0], _shop_stock(progress, 0))
         return
     targets = ids['targets'].get(params[0])
     if not targets:
         raise ValueError('旧版多维事件没有可用关卡或机遇')
     level = ids['floors'][progress['tier_id']]['level']
     target = targets[(level - 1) % len(targets)] if ids['kinds'][params[0]] in (1, 2) else targets[0]
-    progress['phase'] = dict(phase_id=2, event=dict(event_id=params[0], params=[target]))
+    progress['phase'] = adventure_phase(2, params[0], [target])
 
 
 def _shop_stock(progress: dict, refresh: int) -> list:
@@ -599,6 +626,8 @@ def legacy_matrix_request(user: dict, command: int, req: dict) -> tuple:
         raise ValueError('旧版多维变量存档无效')
     user['matrix_legacy'] = state
     status = state.get('game_state', 1)
+    if status == 1 and command in (48012, 48018):
+        _restore_clear_counts(state)
     if command == 48012:
         terminal = _terminal(build_currency_balances(user)[34])
         return {'result': 0}, _start_run(state, req, terminal), []
@@ -623,6 +652,7 @@ def legacy_matrix_request(user: dict, command: int, req: dict) -> tuple:
         if command == 48024:
             _finish_run(state, False)
         else:
+            _restore_clear_counts(state)
             state['game_state'] = 1
             del state['current_progress'], state['end_info']
             for key in ('run_score', 'run_seconds', 'pending_battle', 'run_history_incomplete'):
