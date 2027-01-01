@@ -7,7 +7,7 @@
   "pages": [
     {
       "title": "Overview",
-      "purpose": "High-level overview of the Hoshimi-Public (agl_server) local game server backend, its architecture, and links to child pages for setup, authentication, and core subsystems.",
+      "purpose": "Hoshimi-Public (agl_server) 本地游戏服务器后端概览，涵盖其架构，并提供指向设置、身份验证及核心子系统等相关页面的链接",
       "page_notes": [
         {
           "content": ""
@@ -16,7 +16,7 @@
     },
     {
       "title": "Getting Started & Configuration",
-      "purpose": "Environment setup, 64-bit Python and tolua.dll validation, config.py / config_local.py / AGL_ environment variable priority chain, dependencies, and server.py startup lifecycle.",
+      "purpose": "环境配置、64位 Python 及 tolua.dll 验证、config.py / config_local.py / AGL_ 环境变量的优先级链、依赖项，以及 server.py 的启动生命周期",
       "parent": "Overview",
       "page_notes": [
         {
@@ -26,7 +26,7 @@
     },
     {
       "title": "Authentication & Account Storage",
-      "purpose": "SDK login and token verification (account_auth.py), PBKDF2 password hashing, UserManager thread-safe atomic JSON persistence, and transactional pending journals for guilds and card trades.",
+      "purpose": "SDK 登录与令牌验证（account_auth.py）、PBKDF2 密码哈希处理、基于 `UserManager` 的线程安全原子化 JSON 持久化机制，以及针对公会和卡牌交易的事务性待处理日志（pending journals）",
       "parent": "Overview",
       "page_notes": [
         {
@@ -36,7 +36,7 @@
     },
     {
       "title": "Networking & Protocol Layer",
-      "purpose": "Overview of the multi-protocol asynchronous network gateways, Lua/C protobuf serialization bridge, and protocol coverage auditing, linking to child pages for details.",
+      "purpose": "概述多协议异步网络网关、Lua/C Protobuf 序列化桥接以及协议覆盖范围审计；详情请参阅各子页面",
       "page_notes": [
         {
           "content": ""
@@ -45,7 +45,7 @@
     },
     {
       "title": "Async Gateways & Session Routing",
-      "purpose": "HTTP/CONNECT proxy, direct HTTPS gateway, ETFramework and YSTcp binary TCP framing, UDP battle endpoint, HTTPS photo upload, and ClientSession lifecycle management.",
+      "purpose": "HTTP/CONNECT 代理、HTTPS 直连网关、ETFramework 与 YSTcp 二进制 TCP 分帧、UDP 对战端点、HTTPS 照片上传，以及 ClientSession 生命周期管理",
       "parent": "Networking & Protocol Layer",
       "page_notes": [
         {
@@ -55,7 +55,7 @@
     },
     {
       "title": "Lua Protobuf Bridge & Protocol Coverage",
-      "purpose": "ToluaBridge ctypes wrapper for tolua.dll, client Lua configuration catalog extraction (gameplay_data.py, gameplay_protocol.py), native protobuf battle report parsing, and fallback coverage reporting.",
+      "purpose": "ToluaBridge（针对 tolua.dll 的 ctypes 封装）、客户端 Lua 配置目录提取（gameplay_data.py、gameplay_protocol.py）、原生 Protobuf 战报解析，以及兜底覆盖率报告功能",
       "parent": "Networking & Protocol Layer",
       "page_notes": [
         {
@@ -65,7 +65,7 @@
     },
     {
       "title": "Core Combat & Progression",
-      "purpose": "Overview of single-player battle orchestration, hero cultivation, equipment, economy, and player progression systems, linking to child pages for details.",
+      "purpose": "概览单人战斗编排、英雄培养、装备、经济及玩家成长系统，并提供指向各详细页面的链接",
       "page_notes": [
         {
           "content": ""
@@ -74,7 +74,7 @@
     },
     {
       "title": "Battle Lifecycle, Rewards & Crisis Preview",
-      "purpose": "Battle initialization (start_battle), settlement validation (settle_battle), stage configs, three-star conditions, drop tables, battle progress, and Crisis Preview wave mechanics (reforge.py).",
+      "purpose": "战斗初始化（start_battle）、结算验证（settle_battle）、关卡配置、三星条件、掉落表、战斗进度，以及“危机预演”（Crisis Preview）中的波次机制（reforge.py）",
       "parent": "Core Combat & Progression",
       "page_notes": [
         {
@@ -84,7 +84,7 @@
     },
     {
       "title": "Heroes, Talents & Oath System",
-      "purpose": "Character inventory and skin unlocks (hero_preferences.py), skill/astrolabe/transition talent progression (hero_talents.py, hero_training_progress.py, hero_training.py), and the Oath/Wedding system (hero_oath.py).",
+      "purpose": "角色库存与皮肤解锁（hero_preferences.py）、技能/星盘/过渡天赋的成长进程（hero_talents.py、hero_training_progress.py、hero_training.py），以及誓约/婚礼系统（hero_oath.py）。",
       "parent": "Core Combat & Progression",
       "page_notes": [
         {
@@ -94,7 +94,7 @@
     },
     {
       "title": "Equipment, Economy & Shops",
-      "purpose": "Equipment strengthening, limit breaking, and enchanting (equip_cultivation.py), currency normalization (currency_data.py), shop transactions and refreshes (shop_transactions.py, supply_data.py), and draw/sign-in pools.",
+      "purpose": "装备强化、突破与附魔（equip_cultivation.py），货币标准化（currency_data.py），商店交易与刷新（shop_transactions.py、supply_data.py），以及抽卡/签到奖池。",
       "parent": "Core Combat & Progression",
       "page_notes": [
         {
@@ -104,7 +104,7 @@
     },
     {
       "title": "Tasks, Profile & Team Formations",
-      "purpose": "Daily and weekly task period resets and activity point claims (task_progress.py), user profile customization and poster girl tenure (profile_data.py), and mode-specific reserve team formations (reserve_data.py).",
+      "purpose": "每日及每周任务周期的重置与活跃度奖励领取（task_progress.py）、用户资料自定义及看板娘任期管理（profile_data.py），以及各模式下预备队阵容的编组（reserve_data.py）",
       "parent": "Core Combat & Progression",
       "page_notes": [
         {
@@ -114,7 +114,7 @@
     },
     {
       "title": "Activities, Challenges & Resident Modes",
-      "purpose": "Overview of time-gated rotating activities, endgame challenge modes, resident mini-games, and dormitory systems, linking to child pages for details.",
+      "purpose": "概述限时轮换活动、终局挑战模式、常驻小游戏及宿舍系统，并提供指向各子页面的链接以获取详细信息",
       "page_notes": [
         {
           "content": ""
@@ -123,7 +123,7 @@
     },
     {
       "title": "Activity Periods & Neural Matrix",
-      "purpose": "Fixed-anchor periodic reset calculations (activity_periods.py), dynamic available activity catalog compilation (activity_data.py), and Neural Matrix team locking and scoring (neural_matrix.py).",
+      "purpose": "基于固定锚点的周期性重置计算（activity_periods.py）、动态可用活动目录的汇编（activity_data.py），以及“神经矩阵”（Neural Matrix）团队锁定与评分（neural_matrix.py）",
       "parent": "Activities, Challenges & Resident Modes",
       "page_notes": [
         {
@@ -133,7 +133,7 @@
     },
     {
       "title": "Endgame Challenges & Roguelike Modes",
-      "purpose": "Challenge catalog caching and command routing for Mythic Cleansing, Dream Re-construction, Core Verification, Enchantment, Polyhedron, Matrix/Warchess, and Abyss/Boss challenges.",
+      "purpose": "针对‘神话净化’、‘梦境重构’、‘核心验证’、‘附魔’、‘多面体’、‘矩阵/战棋’以及‘深渊/首领’挑战，对挑战目录缓存及指令路由进行测试",
       "parent": "Activities, Challenges & Resident Modes",
       "page_notes": [
         {
