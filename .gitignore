@@ -6,6 +6,7 @@ config_local.py
 *.pem
 *.pfx
 *.p12
+photo-upload-auto.json
 *.dll
 *.exe
 *.apk

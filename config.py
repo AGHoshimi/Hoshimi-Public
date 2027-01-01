@@ -55,8 +55,9 @@ KEY_FILE = BASE_DIR / "key.pem"
 HOST = os.getenv("AGL_HOST", "0.0.0.0")
 HTTP_PROXY_PORT = int(os.getenv("AGL_HTTP_PORT", "8080"))
 HTTPS_DIRECT_PORT = int(os.getenv("AGL_HTTPS_PORT", "443"))
-# 新客户端切换脚本将 SDK 地址改为本地 HTTP；旧证书模式可显式启用。
+# Windows 默认自动准备照片上传 HTTPS；可用 AGL_ENABLE_HTTPS=0 或 config_local 显式关闭。
 ENABLE_HTTPS = os.getenv("AGL_ENABLE_HTTPS", "0") == "1"
+_EXPLICIT_ENABLE_HTTPS = "AGL_ENABLE_HTTPS" in os.environ
 TCP_GATEWAY_PORT = int(os.getenv("AGL_TCP_PORT", "5001"))
 
 # ---------------------------------------------------------
@@ -83,8 +84,19 @@ try:
     for _k, _v in vars(config_local).items():
         if not _k.startswith("__"):
             globals()[_k] = _v
+            if _k == "ENABLE_HTTPS":
+                _EXPLICIT_ENABLE_HTTPS = True
 except ImportError:
     pass
+
+
+if os.name == "nt" and (ENABLE_HTTPS or not _EXPLICIT_ENABLE_HTTPS):
+    from photo_upload_https import ensure_photo_upload_https
+
+    ENABLE_HTTPS = ensure_photo_upload_https(
+        CERT_FILE, KEY_FILE, enable_https=ENABLE_HTTPS,
+        auto_enable=not _EXPLICIT_ENABLE_HTTPS,
+    )
 
 
 def validate_environment() -> tuple[bool, list[str]]:
