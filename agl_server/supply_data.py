@@ -892,7 +892,7 @@ SUPPLY_DEFINITIONS = {
 
 @lru_cache(maxsize=1)
 def direct_skin_goods() -> dict[int, dict]:
-    """按客户端皮肤映射补齐缺失的动态商品；不覆盖静态商品。"""
+    """按客户端皮肤映射补齐缺失的动态商品, 并为同店场景绑定 dlc 商品编号."""
     from .gameplay_protocol import read_client_data
     rows = read_client_data('''(function()
     local mapping=require('SkinIDToGoodIDCfg')
@@ -900,6 +900,17 @@ def direct_skin_goods() -> dict[int, dict]:
     local items=require('ItemCfg')
     local items2=require('ItemCfg2')
     local shops={require('ShopCfg'), require('ShopCfg2'), require('ShopCfg3'), require('ShopCfg4')}
+    local skin_scenes={}
+    local scene_cfg=require('SkinSceneActionCfg')
+    for _,id in ipairs(scene_cfg.all or {}) do
+        local row=scene_cfg[id]
+        local desc=row and descriptions[row.special_scene_id]
+        local scene_item=row and (items[row.special_scene_id] or items2[row.special_scene_id])
+        if desc and desc.type==21 and desc.param[1]==row.special_scene_id
+            and scene_item and scene_item.type==21 and skin_scenes[row.skin_id]==nil then
+            skin_scenes[row.skin_id]=row.special_scene_id
+        end
+    end
     local rows=setmetatable({}, {json_array=true})
     for _,skin in ipairs(mapping.all) do
         local description=descriptions[skin]
@@ -908,24 +919,40 @@ def direct_skin_goods() -> dict[int, dict]:
             for _,id in ipairs(mapping[skin].goods_id) do
                 local shop=math.floor(id/1000000)
                 if (shop==15 or shop==16 or shop==17) and not (shops[1][id] or shops[2][id] or shops[3][id] or shops[4][id]) then
-                    rows[#rows+1]={id,shop,skin}
+                    rows[#rows+1]={id,shop,skin,skin_scenes[skin] or 0}
                 end
             end
         end
     end
     return rows
 end)()''')
-    return {goods: {'goods_id': goods, 'description': skin, 'shop_id': shop,
-                    'cost_id': 1, 'cost': 1, 'limit_num': 1, 'give': 1}
-            for goods, shop, skin in rows}
+    result, paired = {}, set()
+    for goods, shop, skin, scene in rows:
+        row = {'goods_id': goods, 'description': skin, 'shop_id': shop,
+               'cost_id': 1, 'cost': 1, 'limit_num': 1, 'give': 1, 'dlc': 0}
+        if shop in (15, 17) and scene not in paired and SUPPLY_DEFINITIONS.get(scene) == (21, 15):
+            paired.add(scene)
+            row['dlc'] = 900000000 + scene
+        result[goods] = row
+    return result
+
+
+@lru_cache(maxsize=1)
+def supply_shops() -> dict[int, int]:
+    """让商品定义, 库存和扣款共用场景与配套皮肤的实际店铺."""
+    shops = {description: entry[1] for description, entry in SUPPLY_DEFINITIONS.items()}
+    for sale in direct_skin_goods().values():
+        if sale['dlc']:
+            shops[sale['dlc'] - 900000000] = sale['shop_id']
+    return shops
 
 
 def build_supply_goods() -> dict[int, list[dict]]:
-    """将全部补给定义转换为动态商品配置；本地商品统一售价 1 移转之辉。"""
+    """按皮肤和场景的实际店铺下发补给商品, 统一售价 1 移转之辉."""
     shops = {sid: [] for sid in (3, 4, 5, 6, 15, 16, 17, 18, 24, 25, 34, 35, 36, 37, 42)}
     direct = direct_skin_goods()
     replaced = {(cfg['shop_id'], cfg['description']) for cfg in direct.values()}
-    for description, (_, sid) in SUPPLY_DEFINITIONS.items():
+    for description, sid in supply_shops().items():
         if (sid, description) in replaced:
             continue
         shops[sid].append({"goods_id": 900000000 + description,

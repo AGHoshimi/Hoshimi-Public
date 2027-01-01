@@ -142,7 +142,9 @@ def strengthen(user: dict, equip: dict, request: dict, one_key: bool) -> dict:
 
 
 def equip_request(user: dict, command: int, request: dict) -> dict:
-    """处理刻印写协议，预览结果同样保存，重启后可以确认或放弃。"""
+    """校验确认标记后处理刻印写操作, 预览结果持久化供重登确认或放弃."""
+    if command in (13030, 13034) and type(request.get('confirm')) is not bool:
+        raise ValueError('刻印预览确认标记无效')
     if not user.get('equipment_initialized'):
         user['equipment'] = deepcopy(equipment_data(user)['equip_list'])
         user['equipment_initialized'] = True
@@ -184,6 +186,8 @@ def equip_request(user: dict, command: int, request: dict) -> dict:
         if command == 13034:
             if not equip.get('race_preview'):
                 raise ValueError('没有待确认的神系')
+            if equip['race_preview'] not in cultivation_catalog()['races']:
+                raise ValueError('待确认的神系无效')
             if request['confirm']:
                 equip['race'] = equip['race_preview']
             equip['race_preview'] = 0

@@ -1,5 +1,7 @@
 """客户端资源 build 321 的完整货币定义：ItemCfg type=1 与 CurrencyIdMapCfg。"""
 
+from functools import lru_cache
+
 # item_id: (ItemCfg.type, CurrencyIdMapCfg alias)，0 表示当前 ItemCfg 已不存在。
 CURRENCY_DEFINITIONS = {
     1: (1, 'CURRENCY_TYPE_DIAMOND'),
@@ -329,11 +331,27 @@ def fatigue_recover_time(user: dict, fallback: int | None = None) -> int | None:
     return saved if type(saved) is int and 0 <= saved < 1 << 32 else fallback
 
 
+@lru_cache(maxsize=1)
+def developer_terminal_experience() -> int:
+    """从客户端等级表读取开发账号的满终端经验起点."""
+    from .gameplay_protocol import read_client_data
+    return read_client_data('''(function()
+        local levels = require('PolyhedronTerminalLevelCfg')
+        local experience = 0
+        for _, id in ipairs(levels.all) do
+            experience = math.max(experience, levels[id].exp)
+        end
+        return experience
+    end)()''')
+
+
 def build_currency_balances(user: dict | None = None) -> dict[int, int]:
     """补齐有效余额；已保存的核心字段优先，其他货币按 ID 覆盖默认值。"""
     user = user or {}
     initial = user.get('account_template') == 'normal'
     balances = {i: 0 if initial else DEFAULT_CURRENCY_AMOUNT for i in NATIVE_CURRENCY_IDS + MATERIAL_TOKEN_IDS}
+    if not initial and (user.get('uid') == 10001 or user.get('account') == 'Developer'):
+        balances[46] = developer_terminal_experience()
     balances.update({
         1: user.get("diamond", 0 if initial else 99999),
         2: user.get("gold", 0 if initial else 9999999),
@@ -342,6 +360,8 @@ def build_currency_balances(user: dict | None = None) -> dict[int, int]:
     })
     for item_id, amount in user.get("currencies", {}).items():
         item_id = int(item_id)
+        if item_id == 46 and (type(amount) is not int or not 0 <= amount < 1 << 32):
+            raise ValueError('多维终端经验无效')
         if item_id in balances:
             balances[item_id] = int(amount)
     for item_id, field in CORE_CURRENCY_FIELDS.items():

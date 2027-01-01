@@ -20,6 +20,23 @@ def new_room(room_id: int, position: int) -> dict:
             'liked_num': 0, 'give_furnitures': [], 'exp': 0}
 
 
+def migrate_backhome_state(state: dict, now: int) -> None:
+    """只补齐旧档缺失的餐厅和房间字段, 保留已有经营记录与未知扩展."""
+    rooms = state.get('rooms')
+    if isinstance(rooms, list):
+        for room in rooms:
+            if isinstance(room, dict):
+                room.setdefault('layout', empty_layout())
+    canteen = state.get('canteen')
+    if not isinstance(canteen, dict):
+        return
+    canteen.setdefault('special_event', {'event_id': 0, 'start_time': 0})
+    canteen.setdefault('business', {
+        'earnings': 0, 'last_earnings_update_time': now, 'last_receive_earnings_time': now,
+    })
+    canteen.setdefault('attractive', {'dynamic': 0, 'dynamic_update_time': now})
+
+
 def new_entrust(position: int, task_id: int) -> dict:
     """以固定配置顺序选择委托；不伪称官方随机概率。"""
     cfg = home_config('BackHomeCanteenTaskCfg', task_id)
@@ -53,6 +70,7 @@ def backhome_state(user: dict) -> dict:
                      'get_id_list': [], 'point': 0, 'sequences': [], 'shared': [], 'collected': [],
                      'sequence_likes': [], 'sequence_views': []}}
     state = user['backhome']
+    migrate_backhome_state(state, now)
     for owned in user.get('heroes', []):
         hero_id = owned['id']
         if not owned.get('unlock', 1) or str(hero_id) not in catalog['BackHomeHeroCfg']:
@@ -82,6 +100,13 @@ def backhome_state(user: dict) -> dict:
     if state.get('week', week) != week:
         state['idol']['point'], state['idol']['get_id_list'] = 0, []
     state['week'] = week
+    if not isinstance(state.get('rooms'), list):
+        state['rooms'] = []
+    state['rooms'] = [room for room in state['rooms'] if isinstance(room, dict) and 'id' in room]
+    if not any(room['id'] == 5 for room in state['rooms']):
+        state['rooms'].insert(0, new_room(5, 0))
+    if state.get('exhibition_id') not in {room['id'] for room in state['rooms']}:
+        state['exhibition_id'] = 5
     if not state['idol']['camp_list']:
         camps = catalog['settings']['dorm_idol_hero_exercise_camp_random_list']
         count = catalog['settings']['dorm_idol_hero_exercise_camp_random_num'][0]
@@ -99,12 +124,16 @@ def sync_room_levels(user: dict) -> None:
     for room in state['rooms']:
         if room['id'] == 5 or not room['archives_id']:
             continue
-        previous = room_level(room)
         aid = room['archives_id'][0]
-        room['exp'] = sum(home_config('BackHomeFurniture', r['id'])['dorm_exp'] * r['num'] for r in room['give_furnitures'])
+        hero = state['heroes'].get(str(aid))
+        if hero is None or not isinstance(room.get('give_furnitures'), list):
+            continue
+        previous = room_level(room)
+        room['exp'] = sum(home_config('BackHomeFurniture', r['id'])['dorm_exp'] * r['num'] for r in room['give_furnitures']
+                          if isinstance(r, dict) and str(r.get('id')) in cfgs and r.get('num', 0) >= 0)
         room['exp'] += sum(c['dorm_exp'] * user.get('materials', {}).get(i, 0) for i, c in cfgs.items()
                            if c['is_give'] == 3 and c['hero_id'] == aid)
-        award_room_levels(user, state['heroes'][str(aid)]['hero_id'], room, previous)
+        award_room_levels(user, hero['hero_id'], room, previous)
 
 
 def enter_backhome(user: dict) -> dict:
@@ -185,7 +214,8 @@ def tick_fatigue(user: dict) -> list:
     working = {archive_id(c['hero_id']) for c in state['canteen']['careers'] if c['hero_id'] and str(c['hero_id']) in backhome_catalog()['BackHomeHeroCfg']}
     busy = {archive_id(i) for e in state['canteen']['entrust'] for i in e['hero_list'] if e['start_time']}
     changed = []
-    public = next(r for r in state['rooms'] if r['id'] == 5)['archives_id']
+    public_room = next((r for r in state['rooms'] if r['id'] == 5), None)
+    public = public_room['archives_id'] if public_room else []
     for hero in state['heroes'].values():
         if hero['archives_id'] in working:
             hero['fatigue'] = max(0, hero['fatigue'] - hours * settings['dorm_canteen_work_fatigue'][0] // 100)
@@ -200,7 +230,9 @@ def tick_fatigue(user: dict) -> list:
         rate = settings['dorm_lobby_fatigue_increase'][0] * (3600 // settings['dorm_fatigue_time'][0]) if hero['archives_id'] in public else settings['dorm_base_fatigue_increase'][0]
         private = next((r for r in state['rooms'] if r['id'] != 5 and hero['archives_id'] in r['archives_id']), None)
         if private and hero['archives_id'] not in public:
-            rate = settings['dorm_fatigue_increase'][room_level(private) - 1][1] * (3600 // settings['dorm_fatigue_time'][0])
+            level = room_level(private)
+            if 1 <= level <= len(settings['dorm_fatigue_increase']):
+                rate = settings['dorm_fatigue_increase'][level - 1][1] * (3600 // settings['dorm_fatigue_time'][0])
         remainders = state.setdefault('fatigue_remainder', {})
         key = str(hero['archives_id'])
         gain, remainders[key] = divmod(hours * rate + remainders.get(key, 0), 100)

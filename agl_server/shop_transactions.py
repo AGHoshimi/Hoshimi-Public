@@ -4,11 +4,11 @@ from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 import time
 
-from .battle_rewards import grant_rewards, inventory_pushes, spend_items
+from .battle_rewards import grant_rewards, inventory_pushes, reward_item, spend_items
 from .daily_progress import daily_catalog
 from .gameplay_protocol import read_client_data
 from .push_data import SHOP_GOODS_NOREFRESH
-from .supply_data import build_supply_goods, direct_skin_goods, SUPPLY_DEFINITIONS
+from .supply_data import build_supply_goods, direct_skin_goods, supply_shops
 from .task_progress import update_task_progress
 from .server_clock import business_day, refresh_hour
 from .skin_draw_catalog import skin_shop_goods
@@ -80,11 +80,10 @@ def client_filled_shop_ids() -> set[int]:
 
 @lru_cache(maxsize=8192)
 def shop_good(good_id: int, shop_id: int) -> dict:
-    """返回该商店已配置的商品；本地服不按官服刷新批次隐藏商品。"""
+    """按下发时的店铺归属校验普通补给, 直售皮肤和配套场景."""
     if good_id >= 900000000:
         description = good_id - 900000000
-        entry = SUPPLY_DEFINITIONS.get(description)
-        if entry and entry[1] == shop_id:
+        if supply_shops().get(description) == shop_id:
             return {'goods_id': good_id, 'description': description, 'shop_id': shop_id,
                     'cost_id': 1, 'cost': 1, 'limit_num': -1, 'give': 1}
         return {}
@@ -188,7 +187,7 @@ def shop_stock(user: dict, now: int | None = None) -> dict:
 
 
 def buy_goods(user: dict, request: dict) -> dict:
-    """校验服务器价格、限购和余额，整批扣款发货并保存购买计数。"""
+    """先校验价格, 限购和永久场景归属, 再整批扣款发货并保存购买计数."""
     refresh_shop_periods(user)
     shop_id = request['shop_id']
     rows = request['buy_goods_list']
@@ -250,6 +249,17 @@ def buy_goods(user: dict, request: dict) -> dict:
                 rewards.extend({'id': i, 'num': n * count * cfg.get('give', 1)} for i, n in item['param'])
             else:
                 rewards.append({'id': item_id, 'num': count * cfg.get('give', 1)})
+    scenes = set()
+    for reward in rewards:
+        if reward_item(reward['id'])['type'] != 21:
+            continue
+        if reward['num'] != 1 or reward['id'] in scenes:
+            raise ValueError('同一场景只能购买一次')
+        scenes.add(reward['id'])
+    if scenes:
+        from .profile_data import profile_data
+        if any(row['id'] in scenes and not row['lasted_time'] for row in profile_data(user)['poster_background_list']):
+            raise ValueError('已拥有该场景')
     spend_items(user, costs)
     grant_rewards(user, rewards)
     counts = user.setdefault('shop_purchases', {}).setdefault(str(shop_id), {})

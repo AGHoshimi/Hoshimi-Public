@@ -81,9 +81,13 @@ def validate_layout(user: dict, room: dict, rows: list) -> None:
 def award_room_levels(user: dict, hero_id: int, room: dict, previous: int) -> None:
     """心居升级奖励由服务端发放一次，赠礼事实与奖励同次保存。"""
     aid = archive_id(hero_id)
-    ids = home_config('HeroRecordCfg', aid)['hero_id']
+    record = backhome_catalog()['HeroRecordCfg'].get(str(aid))
+    if not record:
+        return
     owned = {h['id'] for h in user['heroes'] if h.get('unlock', 1)}
-    first = next(i for i in ids if i in owned and str(i) in backhome_catalog()['BackHomeHeroCfg'])
+    first = next((i for i in record['hero_id'] if i in owned and str(i) in backhome_catalog()['BackHomeHeroCfg']), None)
+    if first is None:
+        return
     cfg = home_config('BackHomeHeroCfg', first)
     saved = user['backhome'].setdefault('room_awards', {})
     previous = max(previous, saved.get(str(room['id']), previous))

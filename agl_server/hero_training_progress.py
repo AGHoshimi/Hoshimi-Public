@@ -4,10 +4,15 @@ from .hero_affinity import exchange_data
 from .hero_training_data import owned_hero, total_skill_level, training_catalog
 
 
+def _combo_level(saved: dict) -> int:
+    """未培养和旧档零级连携均使用客户端的初始等级 1."""
+    return max(1, int(saved.get('level', 1)))
+
+
 def combo_info(user: dict, combo_id: int) -> dict:
-    """恢复连携奥义等级及独立条件进度，未培养的连携从零阶开始。"""
+    """按客户端有效等级投影连携奥义, 保留旧档各条件的独立进度."""
     saved = user.get('combo_skills', {}).get(str(combo_id), {})
-    return {'id': combo_id, 'level': saved.get('level', 0),
+    return {'id': combo_id, 'level': _combo_level(saved),
             'progress_list': [{'id': int(i), 'times': n} for i, n in saved.get('progress', {}).items()]}
 
 
@@ -21,27 +26,29 @@ def training_initial_pushes(user: dict) -> list[tuple]:
 
 
 def upgrade_combo(user: dict, request: dict) -> dict:
-    """所有条件达标才推进连携奥义一阶，重复请求不能越过下一阶条件。"""
+    """按客户端显示等级校验全部连携条件, 达标后才保存下一等级."""
     catalog = training_catalog()
     combo = request['cooperate_unique_skill_id']
     cfg = catalog['ComboSkillCfg'].get(str(combo))
     if not cfg:
         raise ValueError('连携奥义不存在')
     heroes = [owned_hero(user, h) for h in cfg['cooperate_role_ids']]
-    current = combo_info(user, combo)['level']
+    state = user.get('combo_skills', {}).get(str(combo), {})
+    current = _combo_level(state)
     if current >= cfg['maxLevel']:
         raise ValueError('连携奥义已达最高等级')
-    state = user.setdefault('combo_skills', {}).setdefault(str(combo), {'level': 0, 'progress': {}})
+    progress = state.get('progress', {})
     for key, condition in catalog['ComboSkillLevelCfg'].items():
         if condition['level'] != current:
             continue
         if condition['condition_type'] == 1:
             value = min(total_skill_level(h, catalog['heroes'][str(h['id'])]['skills'][4]) for h in heroes)
         else:
-            value = state['progress'].get(key, 0)
+            value = progress.get(key, 0)
         if value < condition['target']:
             raise ValueError('连携奥义升级条件未满足')
-    state['level'] = current + 1
+    state.update(level=current + 1, progress=progress)
+    user.setdefault('combo_skills', {})[str(combo)] = state
     return {'result': 0}
 
 
@@ -83,7 +90,7 @@ def training_battle_roles(common: dict) -> set[int]:
 
 
 def complete_training_battle(user: dict, battle: dict, times: int) -> None:
-    """胜利结算仅调用一次；native统计38/39/40的值是完成同调任务的角色ID。"""
+    """胜利时按有效等级累计连携进度, 战报 38/39/40 记录完成同调任务的角色 ID."""
     common, info = battle['common'], battle['reported']['info']
     records = dict(zip(info.get('14', []), info.get('15', [])))
     selected = training_battle_roles(common)
@@ -96,12 +103,14 @@ def complete_training_battle(user: dict, battle: dict, times: int) -> None:
     cfg = training_catalog()['ComboSkillCfg'].get(str(combo))
     if not cfg or not all(h in selected for h in cfg['cooperate_role_ids']):
         return
-    state = user.setdefault('combo_skills', {}).setdefault(str(combo), {'level': 0, 'progress': {}})
+    state = user.setdefault('combo_skills', {}).setdefault(str(combo), {})
+    state['level'] = _combo_level(state)
+    progress = state.setdefault('progress', {})
     for key, condition in training_catalog()['ComboSkillLevelCfg'].items():
         if (condition['level'] == state['level'] and condition['condition_type'] != 1
                 and combo_battle_condition(user, battle, condition)):
             count = max(0, records.get(12, 0)) if condition['condition_type'] == 5 else times
-            state['progress'][key] = min(condition['target'], state['progress'].get(key, 0) + count)
+            progress[key] = min(condition['target'], progress.get(key, 0) + count)
 
 
 def training_battle_pushes(user: dict) -> list[tuple]:
