@@ -1,0 +1,232 @@
+{
+  "repo_notes": [
+    {
+      "content": ""
+    }
+  ],
+  "pages": [
+    {
+      "title": "Overview",
+      "purpose": "High-level overview of the Hoshimi-Public (agl_server) local game server backend, its architecture, and links to child pages for setup, authentication, and core subsystems.",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Getting Started & Configuration",
+      "purpose": "Environment setup, 64-bit Python and tolua.dll validation, config.py / config_local.py / AGL_ environment variable priority chain, dependencies, and server.py startup lifecycle.",
+      "parent": "Overview",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Authentication & Account Storage",
+      "purpose": "SDK login and token verification (account_auth.py), PBKDF2 password hashing, UserManager thread-safe atomic JSON persistence, and transactional pending journals for guilds and card trades.",
+      "parent": "Overview",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Networking & Protocol Layer",
+      "purpose": "Overview of the multi-protocol asynchronous network gateways, Lua/C protobuf serialization bridge, and protocol coverage auditing, linking to child pages for details.",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Async Gateways & Session Routing",
+      "purpose": "HTTP/CONNECT proxy, direct HTTPS gateway, ETFramework and YSTcp binary TCP framing, UDP battle endpoint, HTTPS photo upload, and ClientSession lifecycle management.",
+      "parent": "Networking & Protocol Layer",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Lua Protobuf Bridge & Protocol Coverage",
+      "purpose": "ToluaBridge ctypes wrapper for tolua.dll, client Lua configuration catalog extraction (gameplay_data.py, gameplay_protocol.py), native protobuf battle report parsing, and fallback coverage reporting.",
+      "parent": "Networking & Protocol Layer",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Core Combat & Progression",
+      "purpose": "Overview of single-player battle orchestration, hero cultivation, equipment, economy, and player progression systems, linking to child pages for details.",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Battle Lifecycle, Rewards & Crisis Preview",
+      "purpose": "Battle initialization (start_battle), settlement validation (settle_battle), stage configs, three-star conditions, drop tables, battle progress, and Crisis Preview wave mechanics (reforge.py).",
+      "parent": "Core Combat & Progression",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Heroes, Talents & Oath System",
+      "purpose": "Character inventory and skin unlocks (hero_preferences.py), skill/astrolabe/transition talent progression (hero_talents.py, hero_training_progress.py, hero_training.py), and the Oath/Wedding system (hero_oath.py).",
+      "parent": "Core Combat & Progression",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Equipment, Economy & Shops",
+      "purpose": "Equipment strengthening, limit breaking, and enchanting (equip_cultivation.py), currency normalization (currency_data.py), shop transactions and refreshes (shop_transactions.py, supply_data.py), and draw/sign-in pools.",
+      "parent": "Core Combat & Progression",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Tasks, Profile & Team Formations",
+      "purpose": "Daily and weekly task period resets and activity point claims (task_progress.py), user profile customization and poster girl tenure (profile_data.py), and mode-specific reserve team formations (reserve_data.py).",
+      "parent": "Core Combat & Progression",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Activities, Challenges & Resident Modes",
+      "purpose": "Overview of time-gated rotating activities, endgame challenge modes, resident mini-games, and dormitory systems, linking to child pages for details.",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Activity Periods & Neural Matrix",
+      "purpose": "Fixed-anchor periodic reset calculations (activity_periods.py), dynamic available activity catalog compilation (activity_data.py), and Neural Matrix team locking and scoring (neural_matrix.py).",
+      "parent": "Activities, Challenges & Resident Modes",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Endgame Challenges & Roguelike Modes",
+      "purpose": "Challenge catalog caching and command routing for Mythic Cleansing, Dream Re-construction, Core Verification, Enchantment, Polyhedron, Matrix/Warchess, and Abyss/Boss challenges.",
+      "parent": "Activities, Challenges & Resident Modes",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Resident Modes, Sandbox World & Mini-Games",
+      "purpose": "Resident state initialization and command routing (resident_requests.py, resident_data.py), Hodur/auto-chess/pinball leaderboards (resident_hodur_rank.py), sandbox world quests (resident_world.py), and mini-games.",
+      "parent": "Activities, Challenges & Resident Modes",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Backhome & Dormitory",
+      "purpose": "Dormitory room unlocking, furniture layout validation, hero placement and fatigue dynamics, canteen operations, and backhome idol/visit interactions.",
+      "parent": "Activities, Challenges & Resident Modes",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Social, Guilds & Multiplayer",
+      "purpose": "Overview of cooperative multiplayer rooms, mail and announcements, local guilds, and social features, linking to child pages for details.",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Cooperation Rooms, Mail & Communications",
+      "purpose": "Trial cooperation room lifecycle and matchmaking (cooperation_rooms.py), invitation filtering (cooperation_invites.py), mail delivery and announcements (communications.py), and local activity leaderboards.",
+      "parent": "Social, Guilds & Multiplayer",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Guilds & Social Systems",
+      "purpose": "Local guild management and rankings (local_guild.py), guild boss/battle/expedition modes (guild_boss.py), guild income and mail, friends, Momotalk, illustrations, and achievements.",
+      "parent": "Social, Guilds & Multiplayer",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Administration & Diagnostics",
+      "purpose": "Overview of the local GM web interface, activity reset controls, Windows client extension telemetry, and diagnostic bundle tooling, linking to child pages for details.",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "GM Web Interface & Activity Resets",
+      "purpose": "Loopback-restricted GM REST API (gm_admin.py), frontend dashboard (gm_web/), account backup/restore and audit logging, and targeted activity resets for Mythic, Dream, Core, and Polyhedron.",
+      "parent": "Administration & Diagnostics",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Client Extension, Diagnostics & Asset Patching",
+      "purpose": "Hoshimi-EXT DLL injection and Win32 named-pipe telemetry capture (client_ext.py), rotating log capture (diagnostic_logging.py), diagnostic ZIP bundle export (diagnostic_bundle.py), and Unity skin patching.",
+      "parent": "Administration & Diagnostics",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    },
+    {
+      "title": "Glossary",
+      "purpose": "Definitions of codebase-specific terms, jargon, abbreviations, and domain concepts (e.g., ToluaBridge, ETFramework, YSTcp, Hoshimi-EXT, Mythic Cleansing, Neural Matrix, Astrolabe, Oath System, Poster Girl, GM Admin) with code pointers.",
+      "page_notes": [
+        {
+          "content": ""
+        }
+      ]
+    }
+  ]
+}
