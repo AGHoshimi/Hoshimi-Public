@@ -90,7 +90,7 @@ def story_phase(user: dict) -> int:
 
 
 def task_data(user: dict) -> dict:
-    """按排期、主子活动资格、年兽战绩、公会归属、剧情阶段和有效期统一筛选任务."""
+    """同步春节盖章和年兽进度, 按排期、资格、剧情阶段和有效期筛选任务."""
     from .local_guild import _guild
     in_guild = _guild(user) is not None
     if 'resident_rogue' in user:
@@ -107,6 +107,10 @@ def task_data(user: dict) -> dict:
         update_backhome_tasks(user)
     from .chapter_maps import update_chapter_tasks
     update_chapter_tasks(user)
+    if isinstance(user.get('battle_progress'), dict) and any(
+            isinstance(key, str) and key.startswith('81:') for key in user['battle_progress']):
+        from .dodge_barrage import update_dodge_barrage_tasks
+        update_dodge_barrage_tasks(user)
     if 'mult_heart_demon' in user:
         from .mult_heart_demon import update_demon_tasks
         update_demon_tasks(user)
@@ -115,6 +119,9 @@ def task_data(user: dict) -> dict:
     tasks = []
     schedule = build_available_activities()
     activities = {cfg['activity_id'] for cfg in schedule if cfg['state'] == 1}
+    if 313611 in activities:
+        from .spring_stamp import update_stamp_tasks
+        update_stamp_tasks(user, schedule)
     if 222721 in activities:
         from .india_nian import update_india_nian_tasks
         if not update_india_nian_tasks(user, schedule):
@@ -202,6 +209,11 @@ def equip_suit_ids() -> list[int]:
 def build_gameplay_pushes(user: dict) -> list[tuple]:
     """在进入大厅前初始化入口与作战页面依赖的数据。"""
     from .activity_pt_scroll import activity_pt_scroll_pushes
+    from .historical_pt import historical_pt_pushes
+    from .historical_challenges import historical_challenge_pushes
+    from .dodge_barrage import dodge_barrage_pushes
+    from .artifact_battle import artifact_battle_pushes
+    from .swimsuit_battle import swimsuit_battle_pushes
     from .resident_data import resident_pushes
     from .hero_training_progress import training_initial_pushes
     from .backhome_requests import backhome_initial_pushes
@@ -231,6 +243,11 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
         *challenge_pushes(user),
         *rogue_pushes(user),
         *activity_pt_scroll_pushes(user),
+        *historical_pt_pushes(user, build_available_activities()),
+        *historical_challenge_pushes(user, build_available_activities()),
+        *dodge_barrage_pushes(user, build_available_activities()),
+        *artifact_battle_pushes(user, build_available_activities()),
+        *swimsuit_battle_pushes(user, build_available_activities()),
         *mult_heart_demon_pushes(user),
         *resident_pushes(user),
         *training_initial_pushes(user),
@@ -240,11 +257,29 @@ def build_gameplay_pushes(user: dict) -> list[tuple]:
 
 
 def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
-    """同步航程、锁队和通关历史, 已在结算前发送的擂台与分区页面不重复推送."""
+    """同步航程、锁队、通关历史和春节音游目标, 已发送的擂台与分区页面不重复推送."""
     from .battle_progress import story_progress
     from .equip_exploration import exploration_pushes
     from .hero_oath import assignment_pushes
     from .hero_training_progress import training_battle_pushes
+    if stage_type == 81:
+        data = training_battle_pushes(user) + assignment_pushes(user)
+        return [(cmd, encode_message(cmd, values), 0, 0.0) for cmd, values in data]
+    if stage_type == 25:
+        from .artifact_battle import artifact_battle_pushes
+        data = artifact_battle_pushes(user, build_available_activities())
+        data += training_battle_pushes(user) + assignment_pushes(user)
+        return [(cmd, encode_message(cmd, values), 0, 0.0) for cmd, values in data]
+    if stage_type in (26, 38):
+        from .historical_challenges import historical_challenge_pushes
+        data = historical_challenge_pushes(user, build_available_activities(), stage_type)
+        data += training_battle_pushes(user) + assignment_pushes(user)
+        return [(cmd, encode_message(cmd, values), 0, 0.0) for cmd, values in data]
+    if stage_type in (30, 49, 50):
+        from .historical_pt import historical_pt_pushes
+        data = historical_pt_pushes(user, build_available_activities(), stage_type)
+        data += training_battle_pushes(user) + assignment_pushes(user)
+        return [(cmd, encode_message(cmd, values), 0, 0.0) for cmd, values in data]
     if stage_type == 1003:
         from .abyss import abyss_data
         data = [(55001, abyss_data(user)), (63005, reserve_data(user))]
@@ -353,10 +388,13 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
     elif stage_type == 72:
         from .resident_monster import monster_data
         data = [(83401, monster_data(user))]
-    elif stage_type in (602, 603, 71, 73, 74, 84, 85, 86, 87, 89, 92, 75):
+    elif stage_type == 71:
+        from .swimsuit_battle import swimsuit_battle_pushes
+        data = swimsuit_battle_pushes(user, build_available_activities())
+    elif stage_type in (602, 603, 70, 73, 74, 84, 85, 86, 87, 89, 92, 75):
         from .resident_data import resident_pushes
         commands = {602: {24051}, 603: {89401}, 74: {83125}, 84: set(), 85: set(), 86: {68171}, 87: {89011},
-                    89: {68181}, 92: {89421}, 71: set(), 73: set(), 75: set()}[stage_type]
+                    89: {68181}, 92: {89421}, 70: set(), 73: set(), 75: set()}[stage_type]
         data = [(c, v) for c, v in resident_pushes(user) if c in commands]
         if stage_type == 74:
             resident = user.setdefault('resident', {})
@@ -366,6 +404,9 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
             if row:
                 data.append((83125, {'rhythm_stage_info': {'id': row['id'],
                     'star_id_list': [1] if row.get('sign') else [], 'use_seconds': row.get('seconds', 0)}}))
+            if stage_id == 62:
+                from .resident_world import spring_world_pushes
+                data.extend(spring_world_pushes(user, 10114))
         if stage_type in (84, 85):
             from .resident_world import world_data, world_sea_data
             data.append((28803, world_data(user)))

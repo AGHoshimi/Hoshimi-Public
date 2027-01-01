@@ -53,7 +53,8 @@ def refresh_task_periods(user: dict, now: int | None = None) -> None:
                 daily = kind == 6 and cfg['type'] == 3001 and cfg['activity_id'] in _DAILY_ACTIVITIES
                 recall = kind == 6 and cfg['type'] == 205 and cfg['activity_id'] == _RECALL_TASK_ACTIVITY
                 opening = cfg['activity_id'] == NEW_SERVER and cfg['type'] == (1001 if kind == 6 else 1002)
-                if cfg['type'] == kind or daily or recall or opening or (kind == 5 and cfg['type'] == 11):
+                swimsuit_weekly = kind == 5 and cfg['type'] == 702 and cfg['activity_id'] == 282951
+                if cfg['type'] == kind or daily or recall or opening or swimsuit_weekly or (kind == 5 and cfg['type'] == 11):
                     tasks.pop(str(cfg['id']), None)
             user.setdefault('task_points', {}).pop('1' if kind == 6 else '3', None)
             if kind == 5:
@@ -120,7 +121,7 @@ def claim_available_task_points(user: dict, point_id: int) -> list[dict]:
 
 
 def claim_tasks(user: dict, ids: list[int], task_type: int = 0) -> dict:
-    """整批校验任务并分账, 按已领取的周任务数和金色雨花环数量推进后续任务."""
+    """整批校验任务资格和盖章前置, 按已领周任务数和金色雨花环数量推进后续任务."""
     from .gameplay_data import client_catalog, task_data
     active = {row['id'] for row in task_data(user)['assignment_list']}
     catalog = {cfg['id']: cfg for cfg in client_catalog()['tasks']}
@@ -133,8 +134,10 @@ def claim_tasks(user: dict, ids: list[int], task_type: int = 0) -> dict:
     weekly = guild_count = 0
     for task_id in ids:
         cfg = catalog.get(task_id)
-        if cfg and cfg['activity_id'] == STAMP_ACTIVITY and not stamp_task_open(task_id):
-            raise ValueError('春节盖章任务未开放')
+        if cfg and cfg['activity_id'] == STAMP_ACTIVITY:
+            from .resident_world import world_condition, world_state
+            if not stamp_task_open(task_id) or not world_condition(world_state(user), cfg['phase']):
+                raise ValueError('春节盖章任务未开放')
         if cfg and cfg['activity_id'] == NEW_SERVER and not new_server_open(user):
             raise ValueError('新服任务未开放')
         progress = user.get('tasks', {}).get(str(task_id), {})
@@ -151,7 +154,7 @@ def claim_tasks(user: dict, ids: list[int], task_type: int = 0) -> dict:
         assets = (52001, 52002, 52003)
         income = [row for row in rewards if row['id'] in assets]
         personal = [row for row in rewards if row['id'] not in assets]
-        _credit_guild_income(user['local_guild'], income, business_day(int(time.time())))
+        _credit_guild_income(user, income, business_day(int(time.time())))
     for task_id in ids:
         user['tasks'][str(task_id)]['complete_flag'] = 1
     if regression:

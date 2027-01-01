@@ -28,8 +28,8 @@ from .proto_bridge import get_bridge
 from .auto_responder import generate_response
 from .account_queries import QUERY_COMMANDS, account_query
 from .online_requests import ONLINE_SERVICE_COMMANDS, online_service_request
-from .guild_boss import GUILD_BOSS_COMMANDS, guild_boss_request
-from .guild_expedition import EXPEDITION_COMMANDS, expedition_pushes, expedition_request
+from .guild_boss import GUILD_BOSS_COMMANDS, _blocked_this_week, guild_boss_request
+from .guild_expedition import EXPEDITION_COMMANDS, expedition_chat, expedition_pushes, expedition_request
 from .legacy_activities import LEGACY_ACTIVITY_COMMANDS, legacy_activity_pushes, legacy_activity_request
 from .legacy_warchess import LEGACY_CHESS_COMMANDS, legacy_chess_request
 from . import protocol_coverage
@@ -167,7 +167,9 @@ from .backhome_requests import BACKHOME_COMMANDS, BACKHOME_ONEWAY_COMMANDS, back
 from .backhome_data import backhome_state
 from .account_defaults import finish_guide
 from .local_social import recommend_friends, search_friend, user_briefs
-from .local_guild import _guild_task_pages, acknowledge_guild_chat, local_guild_pushes, local_guild_query, local_guild_request
+from .guild_members import guild_members, membership_change, settle_election
+from .local_guild import (_guild_page, _guild_task_pages, acknowledge_guild_chat, guild_peer_changes,
+                          local_guild_pushes, local_guild_query, local_guild_request)
 from .cooperation_invites import invite_candidates, recent_cooperation_players, update_invite_restrictions
 from .cooperation_rooms import COOPERATION_COMMANDS, cooperation_disconnect, cooperation_login, cooperation_request
 from .social_reports import REPORT_COMMANDS, submit_report
@@ -187,7 +189,7 @@ from .admin_cat_explore import EXPLORE_COMMANDS, explore_request
 from .equip_cultivation import EQUIP_COMMANDS, equip_request, equip_pushes
 from .servant_cultivation import SERVANT_COMMANDS, servant_request, servant_pushes
 from .polyhedron_game import POLYHEDRON_COMMANDS, polyhedron_data, polyhedron_request
-from .battle_rewards import inventory_currencies, inventory_pushes, equipment_data
+from .battle_rewards import inventory_currencies, inventory_pushes, equipment_data, reward_item
 from .native_protocol import battle_report
 from .equip_exploration import exploration_request
 from .battle_progress import story_progress
@@ -214,7 +216,6 @@ ACTIVITY_COMMAND_HANDLERS = {
     34012: total_recharge_request,
     34118: total_recharge_request,
     60056: spring_shop_request,
-    27030: moon_party_share,
     27600: recall_request,
     64088: recall_request,
     64092: recall_request,
@@ -584,6 +585,7 @@ class ClientSession:
         self.closed: bool = False
         self.battle: dict | None = None
         self.blood_duel: BloodCardDuel | None = None
+        self.equip_replay: tuple[int, int, bytes, bytes] | None = None
 
     def add_delayed_task(self, task: asyncio.Task):
         if self.closed:
@@ -700,8 +702,17 @@ def sync_activity_periods():
 
 def sync_session_periods(session, user):
     """同步到期战斗及跨日培养状态，编码成功后再替换会话。"""
-    from .activity_periods import period_pushes
-    pushes = period_pushes(user, session.user_data) + cultivate_daily_reset(session.user_data, user)
+    from .activity_periods import append_safe_period_pushes, period_pushes
+    pushes = period_pushes(user, session.user_data)
+    previous = session.user_data.get('local_guild')
+    guild = user.get('local_guild')
+    if (isinstance(previous, dict) and isinstance(guild, dict) and previous.get('post') == 4
+            and guild.get('post') == 3 and previous.get('joined') == guild.get('joined')
+            and previous.get('generation') == guild.get('generation')):
+        pushes.append((31211, {}))
+    if user.get('guild_assist_mail_id') and user['guild_assist_mail_id'] != session.user_data.get('guild_assist_mail_id'):
+        pushes.append((30001, mail_brief(user)))
+    append_safe_period_pushes(pushes, user, '跨日培养', lambda: cultivate_daily_reset(session.user_data, user))
     frames = b''.join(pack_ystcp(c, encode_message(c, v))
                       for c, v in pushes)
     session.user_data = user
@@ -785,7 +796,7 @@ def handle_native_battle(packet: bytes, context: dict) -> list[bytes]:
     return []
 
 def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=None, session: Optional[ClientSession] = None) -> bytes | None:
-    """处理 ET 与玩法请求, 按响应顺序同步成功结算的活动进度, 编码和写盘后再替换会话."""
+    """处理 ET 与玩法请求, 按客户端回调顺序同步状态, 成功编码和写盘后再替换会话."""
     if opcode == 100:  # Op_ping -> Op_pong
         c_time = decode_ping(body)
         s_time = int(time.time() * 1000)
@@ -809,6 +820,7 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
         resp_pb = None
         resp_extra = None
         resp_before = []
+        cache_equip_reply = False
         if session and not session.user_id and cmd not in (10038, 10042):
             # 游戏业务必须在账号验证完成后才能读取或修改存档。
             session.close()
@@ -820,12 +832,19 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 session.close()
                 return None
             if saved_user and cmd not in (10038, 10042):
+                for uid, code, data in settle_election(saved_user):
+                    _notify_friend(uid, code, data)
                 sync_session_periods(session, saved_user)
             if session.user_data.get('battle_session'):
                 session.battle = session.user_data['battle_session']
             refresh_task_periods(session.user_data)
             if cmd not in (20012, 20014, 20016):
                 refresh_shop_periods(session.user_data)
+        if session and session.equip_replay is not None:
+            previous_cmd, previous_index, previous_payload, previous_reply = session.equip_replay
+            if c_idx != 0 and (cmd, c_idx, pb_payload) == (previous_cmd, previous_index, previous_payload):
+                return previous_reply
+            session.equip_replay = None
         track_stickers = session and session.user_data and cmd not in (10038, 10042, 12036)
         if track_stickers:
             sticker_count = len(session.user_data.get('unlocked_stickers') or ())
@@ -858,6 +877,9 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
             user = user_mgr.authenticate_token(login.get('gstoken', ''))
             if not user or login.get('user_id') != user['uid'] or not matches_game_account(user, login.get('account')):
                 return pack_ystcp(10043, bridge.encode_sc_10043(result=1), index=c_idx, server_index=c_idx)
+            for uid, code, data in settle_election(user):
+                if uid != user['uid']:
+                    _notify_friend(uid, code, data)
             if user['account'].casefold() == 'developer':
                 user["heroes"] = build_max_heroes(user.get("heroes"))
             materialize_currencies(user)
@@ -1383,9 +1405,10 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 if cmd == 67004:
                     resp_before = [(c, data) for c, data, _, _ in resp_extra]
                     resp_extra = None
-                get_user_manager().save_user(user)
-                session.user_data = user
-            except ValueError as error:
+                if values['result'] == 0:
+                    get_user_manager().save_user(user)
+                    session.user_data = user
+            except (ValueError, OSError) as error:
                 print(f'[观测站拒绝] 指令={cmd} {error}')
                 resp_before, resp_extra = [], None
                 resp_pb = encode_message(resp_cmd, {'result': 1})
@@ -1507,7 +1530,7 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 if user != session.user_data:
                     get_user_manager().save_user(user)
                 session.user_data = user
-            except (ValueError, OSError) as error:
+            except (ValueError, OSError, StopIteration, KeyError, TypeError, IndexError) as error:
                 print(f'[游园街／社交操作拒绝] 指令={cmd} {error}')
                 if cmd in BACKHOME_ONEWAY_COMMANDS or cmd == 32132:
                     return None
@@ -1639,8 +1662,13 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 pushes = home_purchase_pushes(user, values)
                 if pushes is None:
                     # 客户端会按购买结果更新限购次数；全量 20009 会重建商店并丢失返回按钮。
-                    pushes = inventory_pushes(user) + [(14009, hero_info_data(user)),
-                        (46011, servant_data(user)), (32009, profile_snapshot(user))]
+                    scene_items = [{'id': item['id'], 'num': item['num'], 'time_valid': 0}
+                                   for item in values['give_items'] if reward_item(item['id'])['type'] == 21]
+                    pushes = inventory_pushes(user)
+                    if scene_items:
+                        pushes.append((17023, {'normal_items': scene_items}))
+                    pushes += [(14009, hero_info_data(user)),
+                               (46011, servant_data(user)), (32009, profile_snapshot(user))]
                 # 购买会推进每日商店任务，任务面板必须收到最新进度。
                 pushes.append((28001, task_data(user)))
                 pushes.extend(spring_shop_spend(user, values['cost_items']))
@@ -1831,12 +1859,15 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 # 66038 只设置连携奥义，官服不跟 18001 状态推送；
                 # 多发会把客户端刚开始的挑战流程重置成转圈。
                 resp_before = [] if cmd == 66038 else [(18001, encode_message(18001, data))]
+                if cmd != 66038:
+                    from .polyhedron_conditions import condition_history
+                    resp_before.append((51001, encode_message(51001, condition_history(user, data))))
                 if data['game']['state'] == 3:
                     resp_before.append((18005, encode_message(18005, {'end_info': user.get('polyhedron_settlement', {})})))
                 resp_extra = [(c, encode_message(c, v), 0, 0.0) for c, v in inventory_pushes(user)]
                 get_user_manager().save_user(user)
                 session.user_data = user
-            except ValueError as error:
+            except (ValueError, OSError) as error:
                 print(f'[多维变量拒绝] 指令={cmd} {error}')
                 resp_before = []
                 resp_extra = None
@@ -1875,6 +1906,8 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     raise ValueError('未登录')
                 user = deepcopy(session.user_data)
                 handler = equip_request if cmd in EQUIP_COMMANDS else servant_request
+                if cmd in (13030, 13034) and not message_has_field(cmd, pb_payload, 'confirm'):
+                    raise ValueError('刻印预览确认标记缺失')
                 values = handler(user, cmd, decode_message(cmd, pb_payload))
                 resp_pb = encode_message(resp_cmd, values)
                 pushes = inventory_pushes(user)
@@ -1897,6 +1930,8 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 resp_before = []
                 resp_extra = None
                 resp_pb = encode_message(resp_cmd, {'result': 1})
+            else:
+                cache_equip_reply = c_idx != 0 and cmd in (13030, 13032, 13034, 13046)
         elif cmd in LOADOUT_COMMANDS or cmd in (34032, 34034, 34036):
             resp_cmd = cmd + 1
             try:
@@ -1944,6 +1979,9 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     # 送礼回调只刷新界面，必须先收到经验；升级回调自行加级，仍保持后推。
                     resp_before = [(c, pb) for c, pb, _, _ in resp_extra]
                     resp_extra = []
+                elif cmd == 73018:
+                    resp_before = [(c, pb) for c, pb, _, _ in resp_extra if c == 73003]
+                    resp_extra = [push for push in resp_extra if push[0] != 73003]
                 if cmd not in (14042, 14122):
                     get_user_manager().save_user(user)
                     session.user_data = user
@@ -2366,6 +2404,8 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 if battle['common']['type'] == 52:
                     data = polyhedron_data(user)
                     resp_before = [(18001, encode_message(18001, data))]
+                    from .polyhedron_conditions import condition_history
+                    resp_before.append((51001, encode_message(51001, condition_history(user, data))))
                     if data['game']['state'] == 3:
                         resp_before.append((18005, encode_message(18005, {'end_info': user.get('polyhedron_settlement', {})})))
                 resp_extra += [(c, encode_message(c, v), 0, 0.0) for c, v in
@@ -2566,6 +2606,18 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     raise ValueError('未登录')
                 user = deepcopy(session.user_data)
                 handler = ORDERED_ACTIVITY_COMMAND_HANDLERS[cmd]
+                # 战棋普通触格省略 param, 重置后选择跳过战斗才显式传 0.
+                if cmd == 49006 and not request.get('param') and not message_has_field(cmd, pb_payload, 'param'):
+                    request.pop('param', None)
+                # 公共设置和结晶由会长保管, 操作者仍接收自己的邮件与角色信息.
+                state = user.get('local_guild')
+                deputy = (cmd in (31018, 31024, 31026, 31200, 31202, 33004)
+                          and isinstance(state, dict) and state.get('post') == 2)
+                if deputy and (cmd != 33004 or not _blocked_this_week(user, int(time.time()))):
+                    members = guild_members(user)
+                    if not members:
+                        raise ValueError('公会成员记录无效')
+                    user = members[0]
                 values, before, after = handler(user, cmd, request)
                 if cmd == 11088:
                     after.extend(preview_task_progress_pushes(session.user_data, user, order=2))
@@ -2577,8 +2629,32 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 resp_before = [(code, encode_message(code, data)) for code, data in before]
                 resp_extra = [(code, encode_message(code, data), 0, 0.0) for code, data in after]
                 if values.get('result', 0) == 0 and user != session.user_data:
-                    get_user_manager().save_user(user)
-                    session.user_data = user
+                    peers, notices = [], []
+                    if handler is local_guild_request:
+                        previous = user if deputy else session.user_data
+                        peers, notices = guild_peer_changes(previous, user, cmd, request)
+                        if deputy:
+                            if cmd == 31202:
+                                notices.extend((user['uid'], code, data) for code, data in after if code == 30001)
+                                resp_extra = [entry for entry in resp_extra if entry[0] != 30001]
+                            elif cmd == 31200:
+                                notices.append((user['uid'], 31207, dict(state=1)))
+                            else:
+                                notices.append((user['uid'], *_guild_page(user, user['local_guild'])))
+                            resp_extra.extend((code, encode_message(code, data), 0, 0.0)
+                                              for uid, code, data in notices if uid == session.user_id and code == 30001)
+                            notices = [entry for entry in notices if entry[0] != session.user_id]
+                    frames = [(uid, code, encode_message(code, data)) for uid, code, data in notices]
+                    if peers:
+                        get_user_manager().save_guild_accounts([user, *peers])
+                    else:
+                        get_user_manager().save_user(user)
+                    if deputy:
+                        session.user_data = next((row for row in peers if row['uid'] == session.user_id), session.user_data)
+                    else:
+                        session.user_data = user
+                    for uid, code, data in frames:
+                        _notify_friend(uid, code, data)
             except (ValueError, KeyError, OSError) as error:
                 print(f'[活动操作拒绝] 指令={cmd} {error}')
                 resp_before, resp_extra = [], None
@@ -2749,15 +2825,32 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 print(f'[召回查询拒绝] {error}')
                 resp_before = []
                 resp_pb = encode_message(resp_cmd, {'result': 1})
-        elif cmd == 27500:
-            resp_cmd = 27501
+        elif cmd in (27030, 27500):
+            from copy import deepcopy
+            resp_cmd = cmd + 1
             try:
                 if not session or not session.user_data:
                     raise ValueError('未登录')
-                values = moon_party_messages(session.user_data, decode_message(cmd, pb_payload))
+                request = decode_message(cmd, pb_payload)
+                user = deepcopy(session.user_data) if cmd == 27030 else session.user_data
+                page = None
+                if request['channel_type'] != 1001:
+                    values, page, recipients = expedition_chat(user, cmd, request)
+                elif cmd == 27030:
+                    values, _ = moon_party_share(user, cmd, request)
+                else:
+                    values = moon_party_messages(user, request)
                 resp_pb = encode_message(resp_cmd, values)
+                notice = encode_message(27033, page) if page else None
+                if cmd == 27030:
+                    get_user_manager().save_user(user)
+                    session.user_data = user
+                    if notice:
+                        resp_extra = [(27033, notice, 0, 0.0)]
+                        for uid in recipients:
+                            _notify_friend(uid, 27033, notice)
             except (ValueError, OSError, KeyError) as error:
-                print(f'[活动频道查询拒绝] {error}')
+                print(f'[活动频道请求拒绝] {error}')
                 resp_pb = encode_message(resp_cmd, {'result': 1})
         elif cmd == 27016:
             resp_cmd = 27017
@@ -2829,7 +2922,34 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                     except Exception:
                         pass
             print(f"[服务端] 已处理聊天消息，UID={uid}: {content[:30]}")
-        elif cmd in (27402, 31002, 31004, 31010, 31014, 31016, 31020, 31028, 31030, 31032, 31034,
+        elif cmd in (31010, 31014, 31016, 31020, 31030, 31032, 31034):
+            from copy import deepcopy
+            resp_cmd = cmd + 1
+            try:
+                if not session or not session.user_data:
+                    raise ValueError('未登录')
+                result, changed, pages = membership_change(deepcopy(session.user_data), cmd, decode_message(cmd, pb_payload))
+                result_fields = dict(result=result)
+                if cmd == 31010 and result == 6041:
+                    result_fields['remain_time'] = max(0, session.user_data['guild_exit_at'] + 86400 - int(time.time()))
+                resp_pb = encode_message(resp_cmd, result_fields)
+                frames = [(uid, code, encode_message(code, data)) for uid, code, data in pages]
+                if changed is not None:
+                    if isinstance(changed, list):
+                        get_user_manager().save_guild_accounts(changed)
+                        session.user_data = next((row for row in changed if row['uid'] == session.user_id), session.user_data)
+                    else:
+                        get_user_manager().save_user(changed)
+                        if changed['uid'] == session.user_id:
+                            session.user_data = changed
+                    for uid, code, data in frames:
+                        if uid == session.user_id:
+                            resp_before.append((code, data))
+                        else:
+                            _notify_friend(uid, code, data)
+            except (ValueError, KeyError, OSError):
+                resp_pb = encode_message(resp_cmd, dict(result=1))
+        elif cmd in (27402, 31002, 31004, 31006, 31028,
                      31208, 33002, 33300, 33302):
             resp_cmd = cmd + 1
             try:
@@ -2839,9 +2959,6 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 resp_pb = encode_message(resp_cmd, values)
             except (ValueError, KeyError):
                 resp_pb = encode_message(resp_cmd, {'result': 1})
-        elif cmd == 31006:
-            resp_cmd = 31007
-            resp_pb = encode_message(resp_cmd, {'result': 0, 'recommend_club_list': []})
         elif cmd == 27100:  # cs_27100 -> sc_27101
             resp_cmd = 27101
             resp_pb = bridge.encode_sc_27101(result=0)
@@ -2907,6 +3024,8 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                         session.add_delayed_task(t)
                 else:
                     out += frame
+            if cache_equip_reply:
+                session.equip_replay = (cmd, c_idx, pb_payload, out)
             return out
 
     return None
@@ -3190,6 +3309,15 @@ async def handle_tcp_client(reader: asyncio.StreamReader, writer: asyncio.Stream
             online_disconnect(session)
         except Exception:
             pass
+        if session.user_id and session.user_data and 'local_guild' in session.user_data:
+            try:
+                manager = get_user_manager()
+                account = manager.read_social_user(session.user_id)
+                if account and isinstance(account.get('local_guild'), dict):
+                    account['local_guild']['offline_at'] = int(time.time())
+                    manager.save_guild_accounts([account])
+            except (ValueError, OSError):
+                print('[公会] 未能记录离线时间')
         session.close()
         CLIENT_SESSIONS.pop(writer, None)
         try:

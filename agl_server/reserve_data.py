@@ -45,6 +45,11 @@ def save_reserve(user: dict, command: int, request: dict) -> None:
         active = [h for h in heroes if h['hero_id']]
         if len(heroes) > 3 or len({(h['hero_type'], h['hero_id']) for h in active}) != len(active):
             raise ValueError('队伍角色超限或重复')
+        if command == 63000 and request['team_type'] == 20 and any(h['hero_type'] == 3 for h in active):
+            from .guild_battle import _assist_provider, _team
+            _, assist = _team(user, dict(type=33, hero_list=heroes))
+            _assist_provider(user, assist['uid'], assist['hero_id'])
+            continue
         for hero in active:
             if hero['hero_type'] == 1 and hero['hero_id'] in owned:
                 continue

@@ -86,10 +86,33 @@ def _owned_portraits(user: dict) -> list[int]:
     return list(icons)
 
 
+def _restore_random_info(saved, defaults: list[dict]) -> list[dict]:
+    """按随机设置类型合并旧档, 补齐必要类型并保留有效自定义值."""
+    rows = {row['random_type']: deepcopy(row) for row in defaults}
+    for row in saved if isinstance(saved, list) else []:
+        if not isinstance(row, dict) or type(row.get('random_type')) is not int:
+            continue
+        kind = row['random_type']
+        if kind not in rows:
+            continue
+        merged = deepcopy(rows[kind])
+        for field in ('random_model', 'show_hero_dressing_scene', 'routine_hero_dressing_scene'):
+            value = row.get(field)
+            if type(value) is int and 0 <= value < 1 << 32:
+                merged[field] = value
+        choices = row.get('random_list')
+        if isinstance(choices, list) and all(type(value) is int and 0 <= value < 1 << 32 for value in choices):
+            merged['random_list'] = list(choices)
+        rows[kind] = merged
+    return list(rows.values())
+
+
 def profile_data(user: dict) -> dict:
     """以客户端有效默认值补齐名片, 再恢复已保存的选择和布局."""
     result = decode_message(32009, get_bridge().encode_sc_32009(), 'sc')
+    random_defaults = deepcopy(result['random_info'])
     result.update(deepcopy(user.get('profile', {})))
+    result['random_info'] = _restore_random_info(result.get('random_info'), random_defaults)
     result['poster_background_list'] = [row for row in result['poster_background_list']
                                       if not row['lasted_time'] or row['lasted_time'] > int(time.time())]
     result['icon'] = user.get('portrait', result['icon'])

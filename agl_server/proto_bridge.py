@@ -736,6 +736,7 @@ setmetatable(_G, {{
                 g.cheap_cost_id, g.cheap_cost = info.cost_id, info.cost
                 g.limit_num, g.limit_display = info.limit_num or -1, 1
                 g.refresh_cycle = 0
+                if info.dlc then g.dlc = info.dlc end
             end
             return m:SerializeToString()
         end)()"""

@@ -56,7 +56,9 @@ class UserManager:
     def _init_storage(self):
         USERS_DIR.mkdir(parents=True, exist_ok=True)
         CHAT_DIR.mkdir(parents=True, exist_ok=True)
+        self._guild_recovery = False
         self._card_recovery = False
+        self._recover_guild_change()
         self._recover_card_trade()
 
         if not META_FILE.exists():
@@ -78,6 +80,8 @@ class UserManager:
             self.get_or_create_user(account="Developer", default_nick="Developer")
 
     def _load_json(self, path: Path, default: Any) -> Any:
+        if self._guild_recovery:
+            self._recover_guild_change()
         if self._card_recovery:
             self._recover_card_trade()
         try:
@@ -90,6 +94,8 @@ class UserManager:
 
     def _save_json(self, path: Path, data: Any):
         """原子保存并将写入失败交给调用方，避免向客户端报告虚假成功。"""
+        if self._guild_recovery:
+            self._recover_guild_change()
         if self._card_recovery:
             self._recover_card_trade()
         try:
@@ -194,6 +200,8 @@ class UserManager:
         if type(uid) is not int or not 0 < uid < 2**63:
             return None
         with self._lock:
+            if self._guild_recovery:
+                self._recover_guild_change()
             if self._card_recovery:
                 self._recover_card_trade()
             try:
@@ -327,11 +335,139 @@ class UserManager:
                 self._save_meta(meta)
 
     def save_user(self, user_data: Dict[str, Any]):
+        """普通存档单文件替换, 公会奖励连同会长账本提交."""
         with self._lock:
+            if '_guild_income' in user_data or '_guild_assist' in user_data:
+                self._save_guild_income(user_data)
+                return
             uid = user_data.get("uid")
             if uid:
                 user_file = USERS_DIR / f"{uid}.json"
                 self._save_json(user_file, user_data)
+
+    _GUILD_FIELDS = ('local_guild', 'mails', 'next_mail_id', 'last_guild_message', 'guild_exit_at', 'guild_assists',
+                     'guild_welfare_claims')
+
+    def _save_guild_income(self, user: dict):
+        """先写会长账本及助战次数, 以战果或领奖账号的原子写入为提交点."""
+        from .guild_income import _SharedIncome
+        from .guild_mail import _record_assist
+        member = self.read_social_user(user['uid'])
+        revision = user.get('guild_income_revision', 0)
+        if (not member or member.get('guild_income_revision', 0) != revision
+                or type(revision) is not int or not 0 <= revision < 2**63 - 1):
+            raise ValueError('公会收益已变更')
+        peers, entries = {}, []
+
+        def stage(uid, field):
+            """助战者也可能是会长, 同一账号仅写一次."""
+            if uid not in peers:
+                peers[uid] = self.read_social_user(uid)
+            peer = peers[uid]
+            if not peer or uid == user['uid']:
+                raise ValueError('公会收益账号无效')
+            before = {field: peer[field]} if field in peer else {}
+            entries.append(dict(uid=uid, fields=[field], before=before, member=user['uid'], revision=revision + 1))
+            return peer
+
+        if '_guild_income' in user:
+            change = user['_guild_income']
+            leader = stage(user['local_guild']['owner_id'], 'local_guild')
+            if not isinstance(change, _SharedIncome) or leader.get('local_guild') != change.before:
+                raise ValueError('公会收益已变更')
+            leader['local_guild'] = change.after
+        if '_guild_assist' in user:
+            if not isinstance(user['_guild_assist'], tuple):
+                raise ValueError('公会助战记录无效')
+            uid, week = user['_guild_assist']
+            _record_assist(stage(uid, 'guild_assists'), week)
+        path = DATA_DIR / 'guild.pending'
+        self._save_json(path, entries)
+        updated = dict(user, guild_income_revision=revision + 1)
+        updated.pop('_guild_income', None)
+        updated.pop('_guild_assist', None)
+        try:
+            for peer in peers.values():
+                self.save_user(peer)
+            self.save_user(updated)
+        except Exception:
+            self._recover_guild_change()
+            raise
+        user.pop('_guild_income', None)
+        user.pop('_guild_assist', None)
+        user['guild_income_revision'] = revision + 1
+        try:
+            path.unlink()
+        except OSError:
+            self._guild_recovery = True
+
+    def _recover_guild_change(self):
+        """成员收益以个人存档版本为提交点, 其他批量操作以删除日志为提交点."""
+        path = DATA_DIR / 'guild.pending'
+        self._guild_recovery = False
+        try:
+            if not path.exists():
+                return
+            entries = json.loads(path.read_bytes())
+            if not isinstance(entries, list) or not entries:
+                raise ValueError('公会恢复记录无效')
+            for entry in entries:
+                if 'member' in entry:
+                    member = self.read_social_user(entry['member'])
+                    if not member:
+                        raise ValueError('公会收益账号缺失')
+                    if member.get('guild_income_revision') == entry['revision']:
+                        continue
+                user = self.read_social_user(entry['uid'])
+                if not user or not isinstance(entry['before'], dict):
+                    raise ValueError('公会恢复账号无效')
+                for field in entry['fields']:
+                    if field not in self._GUILD_FIELDS:
+                        raise ValueError('公会恢复字段无效')
+                    if field in entry['before']:
+                        user[field] = entry['before'][field]
+                    else:
+                        user.pop(field, None)
+                self.save_user(user)
+            path.unlink()
+        except Exception as error:
+            self._guild_recovery = True
+            raise OSError('公会操作恢复失败') from error
+
+    def save_guild_accounts(self, users: list[dict]):
+        """公会批量投递或交接时只写入指定业务字段, 保留各账号其他数据."""
+        with self._lock:
+            entries, updates = [], []
+            for changed in users:
+                uid = changed['uid']
+                current = self.read_social_user(uid)
+                if not current:
+                    raise ValueError('公会成员存档缺失')
+                fields = [key for key in self._GUILD_FIELDS
+                          if (key in current) != (key in changed) or current.get(key) != changed.get(key)]
+                if not fields:
+                    continue
+                before = {key: current[key] for key in fields if key in current}
+                entries.append(dict(uid=uid, fields=fields, before=before))
+                for key in fields:
+                    if key in changed:
+                        current[key] = changed[key]
+                    else:
+                        current.pop(key, None)
+                updates.append(current)
+            if len(updates) <= 1:
+                if updates:
+                    self.save_user(updates[0])
+                return
+            path = DATA_DIR / 'guild.pending'
+            self._save_json(path, entries)
+            try:
+                for user in updates:
+                    self.save_user(user)
+                path.unlink()
+            except Exception:
+                self._recover_guild_change()
+                raise
 
     def reserve_card_trade_id(self) -> int:
         """频道按编号去重。先持久化序号，写入失败时允许跳号，不能复用。"""
