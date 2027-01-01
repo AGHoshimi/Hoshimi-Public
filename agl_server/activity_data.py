@@ -83,15 +83,96 @@ def chapter_activity_catalog() -> list[dict]:
         end
         local clients=require('ChapterClientCfg')
         for _,id in ipairs(clients.get_id_list_by_toggle[8]) do add(clients[id].activity_id) end
+        -- 新版战棋保留两组历史期次, 按实际章节配置补齐父子排期.
+        for _,id in ipairs(require('NewWarChessLevelCfg').all) do
+            local child=require('NewWarChessLevelCfg')[id].activity
+            local parent=activities.get_id_list_by_sub_activity_list[child][1]
+            add(parent)
+            local root=activities.get_id_list_by_sub_activity_list[parent][1]
+            if not seen[root] then
+                local c=activities[root]
+                seen[root]=true
+                result[#result+1]={activity_id=root,theme=c.activity_theme,
+                    template=c.activity_template,sub_activity_id_list={parent}}
+            end
+        end
         add(require('ActivityConst').SIGN)
+        -- 历史玩法仅补齐已核对分支, 不开放同主题的其他玩法.
+        for _,name in ipairs({'ActivityPtRepeatCfg','ActivityPt2Cfg','ActivityQuickTrainingCfg','ActivityLimitCalculationCfg','ActivityDodgeBarrageCfg','ActivityArtifactLevelCfg','SwimsuitBattleHeroCfg','ActivityMatrixCfg','StrategyMatrixCfg','PuzzleNewCfg','TangramPuzzleCfg','SimBusinessCfg'}) do
+            local cfg=require(name)
+            for _,id in ipairs(cfg.all) do
+                local usesActivityKey=name=='SwimsuitBattleHeroCfg' or name=='PuzzleNewCfg'
+                    or name=='TangramPuzzleCfg' or name=='SimBusinessCfg'
+                local child=usesActivityKey and id or cfg[id].activity_id
+                local selectedParent=(activities.get_id_list_by_sub_activity_list[child] or {})[1]
+                if name~='ActivityLimitCalculationCfg' or selectedParent==71281 or selectedParent==131281 then
+                    add(child)
+                    local parents=activities.get_id_list_by_sub_activity_list[child] or {}
+                    local parent=parents[1]
+                    if parent then
+                        local branch=child
+                        local c=activities[parent]
+                        if c.activity_template~=100 then
+                            add(parent)
+                            branch=parent
+                            local roots=activities.get_id_list_by_sub_activity_list[parent] or {}
+                            parent=roots[1]
+                            c=parent and activities[parent]
+                        end
+                        if parent then
+                            if not seen[parent] then
+                                seen[parent]=true
+                                table.insert(result,{activity_id=parent,theme=c.activity_theme,
+                                    template=c.activity_template,sub_activity_id_list={}})
+                            end
+                            for _,r in ipairs(result) do if r.activity_id==parent then
+                                local exists=false
+                                for _,sub in ipairs(r.sub_activity_id_list) do if sub==branch then exists=true end end
+                                if not exists then table.insert(r.sub_activity_id_list,branch) end
+                            end end
+                        end
+                    end
+                end
+            end
+        end
+        -- 黄金矿工只接入已核对的八关及其祖先入口, 保留其他联动分支关闭.
+        local branch=require('ActivityConst').ACTIVITY_GOLDMINER
+        add(branch)
+        while true do
+            local parent=(activities.get_id_list_by_sub_activity_list[branch] or {})[1]
+            if not parent then break end
+            if not seen[parent] then
+                local c=activities[parent]
+                seen[parent]=true
+                result[#result+1]={activity_id=parent,theme=c.activity_theme,
+                    template=c.activity_template,sub_activity_id_list={}}
+            end
+            for _,row in ipairs(result) do if row.activity_id==parent then
+                local exists=false
+                for _,id in ipairs(row.sub_activity_id_list) do if id==branch then exists=true end end
+                if not exists then table.insert(row.sub_activity_id_list,branch) end
+            end end
+            branch=parent
+        end
         -- 情报兑换入口按商店的活动排期判断开放状态。
         add(require('ShopListCfg')[12].activity_id)
         return result
     end)()''')
 
 
+def _guild_boss_windows(now: int) -> list[dict]:
+    """联合攻坚每周一刷新, 周六转入挑战, 两阶段使用同一挑战期编号."""
+    from .server_clock import business_day, refresh_hour
+    day = business_day(now)
+    monday = (day - (day - 4) % 7) * 86400 - (8 - refresh_hour()) * 3600
+    saturday = monday + 5 * 86400
+    return [dict(activity_id=aid, theme=0, template=template, sub_activity_id_list=[],
+                 state=int(start <= now < end), start_time=start, stop_time=end)
+            for aid, template, start, end in ((102, 57, monday, saturday), (103, 58, saturday, monday + 7 * 86400))]
+
+
 def build_available_activities() -> list[dict]:
-    """开放主线及常驻子活动，原主题父记录保持结束以解锁常驻页签。"""
+    """按当前时间生成主线、常驻活动和联合攻坚排期."""
     now = int(time.time())
     result = {}
     for aid, (theme, template, subs) in RESOURCE_ACTIVITIES.items():
@@ -126,4 +207,6 @@ def build_available_activities() -> list[dict]:
         if aid in result and aid not in visible:
             result[aid] = {**result[aid], 'state': 0,
                            'start_time': now - 30 * 86400, 'stop_time': now - 86400}
+    for row in _guild_boss_windows(now):
+        result[row['activity_id']] = row
     return list(result.values())

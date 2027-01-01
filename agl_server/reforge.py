@@ -30,7 +30,7 @@ def _catalog() -> dict:
         table.insert(result.levels,{id=id,teams=l.team_list,waves=l.wave_list,reward=l.reward_money,
             free=#l.free_skill_list>0 and l.free_skill_list or nil,ban=#l.ban_skill_list>0 and l.ban_skill_list or nil})
     end
-    for _,id in ipairs(teams.all) do table.insert(result.teams,{id=id,cost=teams[id].cost}) end
+    for _,id in ipairs(teams.all) do table.insert(result.teams,{id=id,cost=teams[id].cost,heroes=teams[id].team_info}) end
     for _,id in ipairs(skills.all) do
         local s=skills[id]
         table.insert(result.skills,{id=id,slot=s.slot,cost=s.cost,count=s.count,locked=s.is_lock})
@@ -118,10 +118,14 @@ def _skill(command: int, key: int, info: dict, level: dict, unlocked: list) -> N
     free = key in level.get('free', ())
     owned = next((r for r in info['skill_list'] if r['skill_id'] == key), None)
     if command == 84012:
-        if free or owned or info['gold'] < skill['cost']:
+        exhausted = owned and 0 < skill['count'] == owned['use_times']
+        if free or (owned and not exhausted) or info['gold'] < skill['cost']:
             raise ValueError('无法购买该技能')
         info['gold'] -= skill['cost']
-        info['skill_list'].append(dict(skill_id=key, use_times=0))
+        if exhausted:
+            owned['use_times'] = 0
+        else:
+            info['skill_list'].append(dict(skill_id=key, use_times=0))
         return
     if not free and (not owned or skill['count'] >= 0 and owned['use_times'] >= skill['count']):
         raise ValueError('没有可用技能')
@@ -197,6 +201,8 @@ def reforge_request(user: dict, command: int, req: dict) -> tuple:
     current = state.get('current', {})
     info = current.get('save_stage_info', {})
     level = _catalog()['levels'][stage]
+    # 使用请求副本中的局面版本, 拒绝放弃重开或改配后收到的旧战报.
+    state['revision'] = state.get('revision', 0) + 1
     if command == 84004:
         info = dict(stage_id=stage, gold=page['gold'], skill_list=[],
                     wave_list=[dict(wave_id=k, team=0, is_pass=0) for k in level['waves']],
@@ -217,12 +223,14 @@ def reforge_request(user: dict, command: int, req: dict) -> tuple:
         finished = state.setdefault('finished', [])
         previous = next((row for row in finished if row['stage_id'] == stage), None)
         result = dict(stage_id=stage, times=(previous or {}).get('times', 0) + 1,
-                      min_lose_point=min((row.get('wave_battle_end_info') or {}).get('lose_point', 0)
+                      min_lose_point=sum(row['wave_battle_end_info'].get('lose_point', 0)
                                          for row in info['wave_list']),
-                      min_use_gold=sum((row.get('wave_battle_end_info') or {}).get('use_gold', 0)
+                      min_use_gold=sum(row['wave_battle_end_info'].get('use_gold', 0)
                                        for row in info['wave_list']),
-                      min_use_seconds=sum((row.get('wave_battle_end_info') or {}).get('use_seconds', 0)
+                      min_use_seconds=sum(row['wave_battle_end_info'].get('use_seconds', 0)
                                           for row in info['wave_list']))
+        if any(not 0 <= result[field] <= 0xffffffff for field in _METRICS):
+            raise ValueError('危机预演累计成绩无效')
         if previous:
             previous['times'] = result['times']
             for field in _METRICS:
@@ -231,6 +239,8 @@ def reforge_request(user: dict, command: int, req: dict) -> tuple:
             finished.append(result)
         del state['current']
         return {'result': 0, 'stage_info': result}, [], []
+    if all(row['is_pass'] for row in info['wave_list']):
+        raise ValueError('危机预演已完成全部波次')
     if command in (84006, 84008, 84010):
         _team(command, req, info)
     elif command in (84012, 84014, 84016, 84018):
@@ -240,19 +250,47 @@ def reforge_request(user: dict, command: int, req: dict) -> tuple:
     return {'result': 0}, [(84027, current)], []
 
 
+def _battle_wave(info: dict, level: dict, wave: int) -> dict:
+    """校验整关编队, 仅允许挑战下一波或按原战斗配置重试最近通过的一波."""
+    waves = info['wave_list']
+    teams = {item['team'] for item in waves}
+    if ([item['wave_id'] for item in waves] != level['waves'] or len(teams) != len(waves)
+            or not teams.issubset(level['teams'])):
+        raise ValueError('危机预演波次编队不完整')
+    previous = None
+    for item in waves:
+        if not item['is_pass']:
+            if item['wave_id'] == wave:
+                return item
+            break
+        previous = item
+    if previous and previous['wave_id'] == wave and isinstance(previous.get('wave_battle_end_info'), dict):
+        return previous
+    raise ValueError('危机预演须按波次依次出战')
+
+
 def prepare_reforge_battle(user: dict, common: dict) -> dict:
     """校验危机预演当前关卡和波次, 返回客户端战斗配置的地图编号."""
     state = user.get('reforge', {}).get('current', {})
     info = state.get('save_stage_info', {})
-    if state.get('chapter_id') != common.get('activity_id'):
+    chapter = common.get('activity_id')
+    _, chapters = _progress(user, build_available_activities())
+    if (state.get('chapter_id') != chapter or not chapters.get(chapter, {}).get('is_unlock')
+            or info.get('stage_id') not in _catalog()['chapters'][chapter]['levels']):
         raise ValueError('危机预演章节不匹配')
     wave = common.get('dest')
     level = _catalog()['levels'].get(info.get('stage_id'))
-    if not level or wave not in level['waves']:
+    if not level or (common.get('battle_times') or 1) != 1:
         raise ValueError('危机预演波次不匹配')
-    row = next((item for item in info.get('wave_list', []) if item['wave_id'] == wave), None)
-    if not row or not row['team'] or row['is_pass']:
+    row = _battle_wave(info, level, wave)
+    team = next((item for item in info['team_list'] if item['team_id'] == row['team']), None)
+    if not team:
         raise ValueError('危机预演波次队伍无效')
+    templates = _catalog()['teams'][row['team']]['heroes']
+    heroes = [hero for hero in common['hero_list'] if hero['hero_id']]
+    if (not 1 <= team['level'] <= len(templates) or any(hero['hero_type'] != 2 for hero in heroes)
+            or [hero['hero_id'] for hero in heroes] != templates[team['level'] - 1]):
+        raise ValueError('危机预演出战阵容与队伍等级不匹配')
     stage = read_client_data(
         f"(function() local r=require('ActivityReforgeWaveCfg')[{int(wave)}]; "
         "return r and r.map_id or 0 end)()")
@@ -263,21 +301,77 @@ def prepare_reforge_battle(user: dict, common: dict) -> dict:
 
 def validate_reforge_battle(user: dict, battle: dict) -> None:
     """重放危机预演战斗前再次校验当前波次仍属于开战快照."""
+    if battle.get('settlement') is not None:
+        return
+    if battle.get('reforge_revision', 0) != user.get('reforge', {}).get('revision', 0):
+        raise ValueError('危机预演局面已变更')
     prepared = prepare_reforge_battle(user, battle['common'])
     if prepared['stage'] != battle['config']['id']:
         raise ValueError('危机预演战斗地图不匹配')
 
 
-def complete_reforge_battle(user: dict, battle: dict, seconds: int) -> None:
-    """胜利后记录危机预演波次成绩, 由 84022 负责整关首通归档."""
-    info = user.get('reforge', {}).get('current', {}).get('save_stage_info', {})
+def _wave_health(battle: dict) -> list:
+    """仅保留本波试用模板对应的角色血量, 兼容战报里的模板编号和角色编号."""
+    from .battle_data import _resolve_battle_hero_id
+    heroes = {}
+    for hero in battle['common']['hero_list']:
+        template = hero['hero_id']
+        if template:
+            actual = _resolve_battle_hero_id(template, 2)
+            heroes[template] = heroes[actual] = actual
+    health = {}
+    for row in battle['reported']['info'].get('characters', []):
+        uid = heroes.get(row.get('1'))
+        left, maximum = row.get('2', 0), row.get('3', 0)
+        if uid and type(left) is int and type(maximum) is int and 0 <= left <= maximum <= 0xffffffff and maximum:
+            health[uid] = dict(hero_id=uid, left_hp=left, max_hp=maximum)
+    return list(health.values())
+
+
+def _consume_skills(info: dict, level: dict) -> int:
+    """免费和无限次技能不计入结算花费, 有限次数耗尽后卸下并允许重购."""
+    selected = {row['id'] for row in info['select_active_skill_list']} | set(info['select_passive_skill_list'])
+    pending = selected.difference(level.get('free', ()))
+    spent, expired = 0, set()
+    for row in info['skill_list']:
+        key = row['skill_id']
+        if key not in pending:
+            continue
+        pending.remove(key)
+        skill = _catalog()['skills'].get(key)
+        if not skill or type(row.get('use_times')) is not int or not 0 <= row['use_times'] < 0xffffffff:
+            raise ValueError('危机预演技能次数无效')
+        if skill['count'] > 0 and not row['use_times']:
+            spent += skill['cost']
+        row['use_times'] += 1
+        if row['use_times'] == skill['count']:
+            expired.add(key)
+        elif 0 <= skill['count'] < row['use_times']:
+            raise ValueError('危机预演技能次数已耗尽')
+    if pending:
+        raise ValueError('危机预演技能未购买')
+    info['select_active_skill_list'] = [s for s in info['select_active_skill_list'] if s['id'] not in expired]
+    info['select_passive_skill_list'] = [key for key in info['select_passive_skill_list'] if key not in expired]
+    return spent
+
+
+def complete_reforge_battle(user: dict, battle: dict, seconds: int) -> dict:
+    """在同一结算中保存出战技能和角色血量, 扣除次数后推送可继续挑战的局面."""
+    current = user['reforge']['current']
+    info = current['save_stage_info']
     wave = battle['common']['dest']
-    row = next((item for item in info.get('wave_list', []) if item['wave_id'] == wave), None)
-    if not row:
-        raise ValueError('危机预演波次存档缺失')
+    level = _catalog()['levels'][info['stage_id']]
+    row = _battle_wave(info, level, wave)
     if row['is_pass']:
-        return
+        # 重试沿用该波技能和费用, 不消耗休整时为下一波准备的技能.
+        row['wave_battle_end_info'].update(use_seconds=seconds, battle_hero_list=_wave_health(battle))
+        return current
+    team = next(item for item in info['team_list'] if item['team_id'] == row['team'])
+    spent = sum(_catalog()['teams'][row['team']]['cost'][:team['level'] - 1])
+    active, passive = info['select_active_skill_list'], info['select_passive_skill_list']
+    spent += _consume_skills(info, level)
     row['is_pass'] = 1
-    row['wave_battle_end_info'] = {'lose_point': 0, 'use_seconds': seconds, 'use_gold': 0,
-                                   'battle_hero_list': [], 'select_active_skill_list': [],
-                                   'select_passive_skill_list': [], 'token': 0}
+    row['wave_battle_end_info'] = dict(lose_point=0, use_seconds=seconds, use_gold=spent,
+                                       battle_hero_list=_wave_health(battle), select_active_skill_list=active,
+                                       select_passive_skill_list=passive, token=0)
+    return current

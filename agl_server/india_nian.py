@@ -4,7 +4,7 @@ from functools import lru_cache
 import time
 
 from .activity_data import build_available_activities
-from .activity_battle import activity_battle_report, activity_battle_team
+from .activity_battle import activity_battle_period, activity_battle_report, activity_battle_team
 from .battle_rewards import inventory_currencies, spend_items
 from .currency_data import build_currency_balances
 from .resident_catalog import resident_rows
@@ -33,19 +33,18 @@ def india_nian_catalog() -> tuple[dict, dict]:
     return rounds, clears
 
 
-def _open(activities: list[dict], now: int) -> bool:
-    """只在年兽专属模板的有效窗口内建立和更新本机轮次."""
-    return any(row['activity_id'] == _ACTIVITY and row['template'] == 272 and row.get('state') == 1
-               and row.get('start_time', 0) <= now < row.get('stop_time', now + 1) for row in activities)
+def _period(activities: list[dict], now: int) -> int | None:
+    """用有效排期的开始时间隔离各次年兽讨伐."""
+    return next((activity_battle_period(row) for row in activities
+                 if row['activity_id'] == _ACTIVITY and row['template'] == 272 and row.get('state') == 1
+                 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)), None)
 
 
-def _snapshot(user: dict, activities: list[dict] | None = None) -> dict | None:
+def _saved_page(user: dict) -> dict | None:
     """核对完整血量与封印归属, 读取历史任务时不要求原活动仍开放."""
     root = user.get('india_nian')
     state = root.get(str(_ACTIVITY)) if isinstance(root, dict) else None
     if not isinstance(state, dict):
-        return None
-    if activities is not None and not _open(activities, int(time.time())):
         return None
     rounds, clears = india_nian_catalog()
     number, bosses = state.get('round'), state.get('boss_list')
@@ -74,6 +73,79 @@ def _snapshot(user: dict, activities: list[dict] | None = None) -> dict | None:
     return dict(activity_id=_ACTIVITY, round=number, boss_list=entries, clear_id_list=list(history))
 
 
+def _saved_period(state: dict, period: int) -> int | None:
+    """无期次标记的旧档按最后补票日判定, 缺少日期时保留个人记录."""
+    if 'period' in state:
+        return state['period'] if type(state['period']) is int and state['period'] >= 0 else None
+    day = state.get('ticket_day')
+    if period and type(day) is int and 0 <= day < business_day(period):
+        return 0
+    return period
+
+
+def _damage(state: dict) -> dict | None:
+    """旧档的扣血只来自本人, 新档单独记录本轮本人有效伤害."""
+    limits = india_nian_catalog()[0][state['round']]
+    remaining = {str(row['id']): limits[row['id']] - row['hp'] for row in state['boss_list']}
+    damage = state.get('personal_damage', remaining)
+    if not isinstance(damage, dict):
+        return None
+    if any(key not in remaining or type(value) is not int or not 0 <= value <= remaining[key]
+           for key, value in damage.items()):
+        return None
+    return damage.copy()
+
+
+def _snapshot(user: dict, period: int | None) -> dict | None:
+    """按最高已到达轮次汇总同服贡献, 已同步过的公共血量只作上限, 不再累计为个人伤害."""
+    from .resident_hodur_rank import rank_accounts
+    if period is None:
+        return None
+    page = _saved_page(user)
+    if not page:
+        return None
+    own = user['india_nian'][str(_ACTIVITY)]
+    if _saved_period(own, period) != period or _damage(own) is None:
+        return None
+    total = {}
+    lowest = {}
+    for account in rank_accounts(user, False):
+        saved = _saved_page(account)
+        if not saved or saved['round'] < page['round']:
+            continue
+        state = account['india_nian'][str(_ACTIVITY)]
+        if _saved_period(state, period) != period:
+            continue
+        damage = _damage(state)
+        if damage is None:
+            continue
+        if saved['round'] > page['round']:
+            page.update(round=saved['round'], boss_list=_round(saved['round']))
+            total.clear()
+            lowest.clear()
+        for row in saved['boss_list']:
+            key = row['id']
+            lowest[key] = min(lowest.get(key, row['hp']), row['hp'])
+            total[key] = total.get(key, 0) + damage.get(str(key), 0)
+    limits = india_nian_catalog()[0][page['round']]
+    for row in page['boss_list']:
+        key = row['id']
+        row['hp'] = min(lowest[key], max(0, limits[key] - total[key]))
+    _next_round(page)
+    return page
+
+
+def _save_page(state: dict, page: dict, period: int, target: int = 0, hit: int = 0) -> None:
+    """换轮丢弃上轮贡献, 同轮只记目标实际减少的血量."""
+    damage = _damage(state) if state['round'] == page['round'] else {}
+    if damage is None:
+        raise ValueError('年兽个人贡献无效')
+    if hit and _levels()[target]['round'] == page['round']:
+        key = str(target)
+        damage[key] = damage.get(key, 0) + hit
+    state.update(round=page['round'], boss_list=page['boss_list'], period=period, personal_damage=damage)
+
+
 def _round(number: int) -> list[dict]:
     """按固定编号顺序生成整轮本机目标, 不携带上一轮溢出伤害."""
     rounds, _ = india_nian_catalog()
@@ -90,15 +162,20 @@ def _next_round(page: dict) -> None:
 def refresh_india_nian(user: dict, activities: list[dict], daily: bool = False) -> list[tuple]:
     """首次进入从满血首轮开始, 按业务日自动补五枚至十五枚, 不截断任务超额所得."""
     now = int(time.time())
-    if not _open(activities, now):
+    period = _period(activities, now)
+    if period is None:
         return []
     root = user.setdefault('india_nian', {})
     if not isinstance(root, dict):
         return []
     key = str(_ACTIVITY)
-    if key not in root:
-        root[key] = dict(round=1, boss_list=_round(1), clear_id_list=[])
-    page = _snapshot(user)
+    old = root.get(key)
+    old_period = _saved_period(old, period) if isinstance(old, dict) else None
+    if key not in root or (old_period is not None and old_period != period):
+        root[key] = dict(round=1, boss_list=_round(1), clear_id_list=[], period=period)
+        if isinstance(old, dict) and 'ticket_day' in old:
+            root[key]['ticket_day'] = old['ticket_day']
+    page = _snapshot(user, period)
     if not page:
         return []
     state = root[key]
@@ -106,10 +183,8 @@ def refresh_india_nian(user: dict, activities: list[dict], daily: bool = False) 
     previous = state.get('ticket_day', day - 1)
     if type(previous) is not int or not 0 <= previous <= day:
         return []
-    _next_round(page)
-    changed = state['round'] != page['round']
-    if changed:
-        state.update(round=page['round'], boss_list=page['boss_list'])
+    changed = state['round'] != page['round'] or state['boss_list'] != page['boss_list']
+    _save_page(state, page, period)
     pushes = []
     if previous < day:
         balance = build_currency_balances(user)[_TICKET]
@@ -125,7 +200,7 @@ def refresh_india_nian(user: dict, activities: list[dict], daily: bool = False) 
 
 def india_nian_seals(user: dict) -> set[int]:
     """预览任务只认已通过的个人封印, 不从讨伐进度推断首通."""
-    page = _snapshot(user)
+    page = _saved_page(user)
     return {_levels()[key]['group_id'] for key in page['clear_id_list']} if page else set()
 
 
@@ -133,7 +208,7 @@ def update_india_nian_tasks(user: dict, activities: list[dict]) -> bool:
     """以本体五轮总血量计算削弱百分比, 分身讨伐不能替代本体或个人封印."""
     from .gameplay_data import client_catalog
     from .task_progress import advance_activity_task
-    page = _snapshot(user, activities)
+    page = _snapshot(user, _period(activities, int(time.time())))
     if not page:
         return False
     levels = _levels()
@@ -161,16 +236,16 @@ def update_india_nian_tasks(user: dict, activities: list[dict]) -> bool:
     return True
 
 
-def _target(user: dict, common: dict) -> tuple[dict, dict, list[int]]:
+def _target(user: dict, common: dict, period: int, settling: bool = False) -> tuple[dict, dict, list[int]]:
     """讨伐限本轮存活首领, 封印限已压制目标, 仅本体封印可重玩."""
-    page = _snapshot(user, build_available_activities())
+    page = _snapshot(user, period)
     level = _levels().get(common['dest'])
     if (not page or not level or common.get('activity_id') != _ACTIVITY or level['round'] > page['round']
             or level.get('extra_cost') != [_TICKET, 1]):
         raise ValueError('年兽活动或目标无效')
     living = any(row['hp'] and _levels()[row['id']]['group_id'] == level['group_id'] for row in page['boss_list'])
     if level['stage_type'] == 0:
-        if level['round'] != page['round'] or not living:
+        if not settling and (level['round'] != page['round'] or not living):
             raise ValueError('年兽讨伐目标已变化')
     elif (level['stage_type'] != 1 or living
           or level['group_id'] != _MAIN_GROUP and level['id'] in page['clear_id_list']):
@@ -181,22 +256,30 @@ def _target(user: dict, common: dict) -> tuple[dict, dict, list[int]]:
     return page, level, [member.hero for member in team]
 
 
-def prepare_india_nian_battle(user: dict, common: dict) -> int:
+def prepare_india_nian_battle(user: dict, common: dict) -> tuple[int, int]:
     """每次进入均在开战副本扣一枚卦印, 普通关卡费用不再重复结算."""
-    _, level, _ = _target(user, common)
+    period = _period(build_available_activities(), int(time.time()))
+    if period is None:
+        raise ValueError('年兽活动未开放')
+    _, level, _ = _target(user, common, period)
     spend_items(user, [dict(id=_TICKET, num=1)])
-    return level['stage_id']
+    return level['stage_id'], period
 
 
 def settle_india_nian_battle(user: dict, battle: dict, won: bool, info: dict) -> list[tuple]:
     """胜利按本人战报伤害压制当前目标或登记封印, 先同步轮次或完整封印列表."""
-    page, level, team = _target(user, battle['common'])
+    period = _period(build_available_activities(), int(time.time()))
+    if (period is None or period != battle.get('india_nian_period', period)
+            or period and battle.get('started', 0) < period):
+        raise ValueError('年兽活动期次已变化')
+    page, level, team = _target(user, battle['common'], period, settling=True)
     if battle['config']['id'] != level['stage_id']:
         raise ValueError('年兽关卡不匹配')
     if not won:
         return []
     state = user['india_nian'][str(_ACTIVITY)]
     if level['stage_type'] == 1:
+        _save_page(state, page, period)
         history = page['clear_id_list']
         if level['id'] not in history:
             history.append(level['id'])
@@ -205,24 +288,28 @@ def settle_india_nian_battle(user: dict, battle: dict, won: bool, info: dict) ->
     _, damage = activity_battle_report(info, team)
     if damage <= 0:
         raise ValueError('年兽讨伐缺少有效伤害')
+    hit = 0
     for row in page['boss_list']:
         if row['id'] == level['id']:
-            row['hp'] = max(0, row['hp'] - damage)
+            hit = min(row['hp'], damage)
+            row['hp'] -= hit
     _next_round(page)
-    state.update(round=page['round'], boss_list=page['boss_list'])
+    _save_page(state, page, period, level['id'], hit)
     return [(76303, dict(result=0, activity_id=_ACTIVITY, round=page['round'], boss_list=page['boss_list']))]
 
 
 def india_nian_pushes(user: dict, activities: list[dict]) -> list[tuple]:
     """登录下发 76301, 包含查询响应所没有的个人挑战记录."""
-    page = _snapshot(user, activities)
+    page = _snapshot(user, _period(activities, int(time.time())))
     return [(76301, page)] if page else []
 
 
 def india_nian_query(user: dict, request: dict) -> dict:
     """查询只返回轮次和首领血量, 未开放、未登录或记录损坏时明确拒绝."""
     activity = request.get('activity_id', 0)
-    page = _snapshot(user, build_available_activities()) if activity == _ACTIVITY and user else None
+    page = None
+    if activity == _ACTIVITY and user:
+        page = _snapshot(user, _period(build_available_activities(), int(time.time())))
     if not page:
         return dict(result=1, activity_id=activity, round=0, boss_list=[])
     return dict(result=0, activity_id=activity, round=page['round'], boss_list=page['boss_list'])

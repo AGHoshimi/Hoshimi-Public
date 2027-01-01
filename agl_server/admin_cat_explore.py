@@ -59,10 +59,13 @@ def explore_state(user: dict) -> dict:
 
 
 def explore_data(user: dict) -> dict:
-    """仅输出 67001 的协议字段，内部日期和领取事实留在存档。"""
+    """仅输出 67001 的协议字段, 日期和待领奖励的技能等级留在存档."""
     state = explore_state(user)
-    return {key: deepcopy(state[key]) for key in ('mimir', 'explore_queue', 'weekly_time',
+    data = {key: deepcopy(state[key]) for key in ('mimir', 'explore_queue', 'weekly_time',
             'daily_time', 'weekly_reward_state', 'weekly_scene_open', 'total_explore_c')}
+    for row in data['explore_queue']:
+        row.pop('settled_skill_level', None)
+    return data
 
 
 def _config(name: str, identifier: int) -> dict:
@@ -78,8 +81,38 @@ def _costs(rows) -> list[dict]:
     return [{'id': item, 'num': amount} for item, amount in rows]
 
 
+def _upgrade_mimir(user: dict, state: dict, request: dict) -> int:
+    """探索中返回专用提示, 已结束的派遣按首次升级前的技能等级结算."""
+    cat_id = request['mimir_id']
+    owned = next((row for row in state['mimir'] if row['mimir_id'] == cat_id), None)
+    if owned is None:
+        return 23000
+    skill_id = _config('ExploreMeowCfg', cat_id)['skill']
+    if request['skill_id'] != skill_id or not owned.get('skill') or owned['skill'][0]['skill_id'] != skill_id:
+        raise ValueError('弥弥技能无效')
+    pending = [row for row in state['explore_queue'] if row['mimir_id'] == cat_id]
+    now = int(time.time())
+    if any(row['stop_time'] > now for row in pending):
+        return 358022
+    skill = _config('ExploreMeowSkillCfg', skill_id)
+    current = owned['skill'][0]['skill_level']
+    if current < 1:
+        raise ValueError('弥弥技能等级无效')
+    if current >= len(skill['skill_effect']):
+        return 2703
+    costs = _costs(skill['skill_up_consume'][current - 1])
+    balances = build_currency_balances(user)
+    if any(cost['id'] in balances and balances[cost['id']] < cost['num'] for cost in costs):
+        return 2116
+    spend_items(user, costs)
+    for row in pending:
+        row.setdefault('settled_skill_level', current)
+    owned['skill'][0]['skill_level'] = current + 1
+    return 0
+
+
 def explore_request(user: dict, command: int, request: dict) -> tuple[dict, list[tuple]]:
-    """校验观测站操作，返回回调及后置库存同步；外层编码成功后保存克隆账号。"""
+    """校验观测站操作, 拒绝时仅返回错误码, 领取时使用本次派遣的技能等级."""
     state, level = explore_state(user), explore_level(user)
     response = {'result': 0}
     if command == 67012:
@@ -95,18 +128,9 @@ def explore_request(user: dict, command: int, request: dict) -> tuple[dict, list
         state['mimir'].append({'mimir_id': cat['id'],
                                'skill': [{'skill_id': cat['skill'], 'skill_level': 1}]})
     elif command == 67002:
-        cat = _config('ExploreMeowCfg', request['mimir_id'])
-        owned = next((row for row in state['mimir'] if row['mimir_id'] == cat['id']), None)
-        if owned is None or request['skill_id'] != cat['skill']:
-            raise ValueError('弥弥或技能无效')
-        if any(row['mimir_id'] == cat['id'] for row in state['explore_queue']):
-            raise ValueError('派遣中的弥弥不能升级')
-        skill = _config('ExploreMeowSkillCfg', cat['skill'])
-        current = owned['skill'][0]['skill_level']
-        if current >= len(skill['skill_effect']):
-            raise ValueError('技能已满级')
-        spend_items(user, _costs(skill['skill_up_consume'][current - 1]))
-        owned['skill'][0]['skill_level'] += 1
+        result = _upgrade_mimir(user, state, request)
+        if result:
+            return {'result': result}, []
     elif command == 67004:
         area = _config('ExploreAreaCfg', request['area_id'])
         cat, hours = request['mimir_id'], request['hour_time']
@@ -137,7 +161,12 @@ def explore_request(user: dict, command: int, request: dict) -> tuple[dict, list
         base_rate = inborn[1] if area['id'] == inborn[0] else 0
         skill_type = skill['skill_type']
         applies = skill_type == 5 or skill_type in (1, 2) and hours <= 8 or skill_type in (3, 4) and hours > 8
-        bonus = skill['skill_effect'][owned['skill'][0]['skill_level'] - 1] if applies else 0
+        bonus = 0
+        if applies:
+            skill_level = dispatched.get('settled_skill_level', owned['skill'][0]['skill_level'])
+            if not 1 <= skill_level <= len(skill['skill_effect']):
+                raise ValueError('弥弥结算技能等级无效')
+            bonus = skill['skill_effect'][skill_level - 1]
         rewards = []
         for item, amount in area['reward']:
             extra = bonus if (item == 53 and skill_type in (2, 4, 5)

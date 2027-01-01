@@ -7,7 +7,7 @@ from .resident_catalog import resident_config, resident_rows
 
 PREVIEW_COMMANDS = {
     28820: (310002,), 61048: (50103, 50104), 65424: (2101,), 68104: (50409,),
-    76006: (50410,), 76010: (50411,), 78052: (2301, 2303), 79102: (171002, 171003),
+    76006: (50410,), 76010: (50411,), 78052: (2301, 2303), 79002: (310201,), 79102: (171002, 171003),
     79414: (172002,), 79511: (170003,), 80100: (50412,), 83132: (50430,),
     84212: (170004,), 84222: (170004,), 84332: (423001, 423003), 85028: (163001,),
     86002: (170003,), 86006: (170004,), 86014: (170004,),
@@ -15,9 +15,30 @@ PREVIEW_COMMANDS = {
     89604: (411008,), 89612: (411008,), 89616: (411009,),
     89702: (422001, 422002), 89708: (422002,),
 }
-PREVIEW_BATTLES = {60: (2201,), 74: (50103, 50104), 84: (330001,), 87: (350001, 350005),
-                   92: (400002, 400003, 400004)}
+PREVIEW_BATTLES = {60: (2201,), 68: (391001,), 71: (51312,), 72: (162001,),
+                   73: (161010, 50414), 74: (50103, 50104, 180002), 81: (50421,),
+                   84: (330001,), 87: (350001, 350005), 92: (400002, 400003, 400004)}
 _BLOCK_SEASONS = {292001: 293231, 332001: 333231, 4020001: 4032301}
+_CLEAR_KINDS = {162001: 72, 161010: 73, 180002: 74, 391001: 68}
+
+
+def _clear_count(user: dict, kind: int, stage: int) -> int:
+    """只读结算事务保存的非负胜场, 缺档为零, 损坏记录不参与任务恢复."""
+    value = user.get('battle_progress', {}).get(f'{kind}:{stage}', {}).get('clear_times', 0)
+    if type(value) is not int or not 0 <= value <= 0xffffffff:
+        raise ValueError('预览任务通关次数无效')
+    return value
+
+
+def _swimsuit_count(user: dict, cfg: dict) -> int:
+    """热音舞步按本期难度的唯一地图累计胜场, 七个角色入口不重复累计同一地图."""
+    from .swimsuit_battle import swimsuit_battle_catalog
+    if cfg['activity_id'] != 282001 or len(cfg['additional_parameter']) != 1:
+        return 0
+    subtype = cfg['additional_parameter'][0]
+    stages = {row['stage'] for row in swimsuit_battle_catalog()['entries']
+              if row['parent'] == 282951 and row['subtype'] == subtype}
+    return sum(_clear_count(user, 71, stage) for stage in stages)
 
 
 def _block_progress(user: dict, cfg: dict) -> int:
@@ -37,12 +58,14 @@ def _block_progress(user: dict, cfg: dict) -> int:
 
 
 def _music_progress(music: dict, params: list) -> int:
-    """按乐曲活动匹配通关记录, 只对要求难度和评价的任务检查准确率."""
-    from .resident_music import music_grades
+    """按结算上限筛选已完成的乐曲, 评价仍使用配置原分数作为准确率基准."""
+    from .resident_music import music_grades, music_score_limit
     songs = {row['id']: row for row in resident_rows('ActivityMusicCfg') if row['activity_id'] == params[0]}
     for row in music.get('challenge_info', []):
         song = songs.get(row['id'])
-        if not song or row['sign'] not in (1, 2, 3) or not 0 <= row['score'] <= song['total_score']:
+        if not song or row['sign'] not in (1, 2, 3):
+            continue
+        if not 0 <= row['score'] <= music_score_limit(song['total_score']):
             continue
         if len(params) == 1:
             return 1
@@ -136,6 +159,20 @@ def _record_value(user: dict, cfg: dict) -> int:
     """从有效的出航、探索和关卡记录恢复进度, 不将库存、连胜或动画状态当作战果."""
     condition, params = cfg['condition'], cfg['additional_parameter']
     resident = user.get('resident', {})
+    if condition in _CLEAR_KINDS:
+        return int(len(params) == 1 and _clear_count(user, _CLEAR_KINDS[condition], params[0]) > 0)
+    if condition == 50414 and len(params) == 1:
+        row = resident_config('ActivityCatchDuckCfg', params[0])
+        return int(row['type'] == 1 and _clear_count(user, 73, row['stage_id']) > 0)
+    if condition == 51312:
+        return _swimsuit_count(user, cfg)
+    if condition == 50421 and len(params) == 2:
+        from .dodge_barrage import _progress
+        record = _progress(user, params[0])
+        return int(record.get('clear_times', 0) > 0 and record.get('clear_point', 0) >= params[1])
+    if condition == 310201 and cfg['activity_id'] == 312002 and len(params) == 1:
+        score = user.get('marble', {}).get('312791', {}).get('endless', 0)
+        return int(type(score) is int and params[0] <= score <= 0xffffffff)
     if condition == 2101 and params[1] == 1:
         score = user.get('snowball', {}).get('scores', {}).get(str(params[0]), 0)
         return int(params[2] <= score <= 2147483647)

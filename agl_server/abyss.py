@@ -6,6 +6,7 @@ import time
 
 from .battle_progress import progress
 from .battle_rewards import grant_rewards
+from .activity_periods import DEFAULT_ANCHOR
 from .gameplay_protocol import read_client_data
 from .reserve_data import save_reserve
 from .server_clock import business_day
@@ -29,20 +30,56 @@ def abyss_catalog() -> dict:
     end)()''')
 
 
+def abyss_period(now: int | None = None) -> tuple[int, int]:
+    """沿用项目周一业务日锚点计算固定七天窗口, 查询不延长截止时间."""
+    now = int(time.time()) if now is None else now
+    duration = 7 * 86400
+    start = DEFAULT_ANCHOR + max(0, (now - DEFAULT_ANCHOR) // duration) * duration
+    return start, start + duration
+
+
+def abyss_current_period(user: dict) -> bool:
+    """榜单只读取已迁移到当期的战果, 不修改离线账号或采纳无期次的旧成绩."""
+    return user.get('abyss', {}).get('period_start') == abyss_period()[0]
+
+
 def abyss_state(user: dict, now: int | None = None) -> dict:
-    """迁移旧通关记录，保留历史最高层，并按业务日恢复有限重置次数。"""
+    """先保留历史通关, 跨期清理路线及占用, 同期只按业务日恢复重置次数."""
+    now = int(time.time()) if now is None else now
     cfg = abyss_catalog()
     state = user.setdefault('abyss', {})
     completed = [c['level'] for c in cfg['layers']
                  if all(progress(user, 1003, s[1]).get('clear_times') for s in c['stage_list'])]
     state['history_max_layer'] = max([state.get('history_max_layer', 0)] + completed + user.get('abyss_rewards', []))
+    start, end = abyss_period(now)
+    previous = state.get('period_start')
+    if previous is not None and start > previous:
+        records = user.get('battle_progress', {})
+        for key in list(records):
+            if key.startswith('1003:'):
+                del records[key]
+        for entries in user.get('reserve', {}).values():
+            for entry in entries:
+                if entry.get('team_type') == 104:
+                    entry['cont_teams'] = []
+                    entry.pop('data', None)
+        state.update(bosses={}, serial=state.get('serial', 0) + 1,
+                     layer_reset_time=cfg['layer_limit'], stage_reset_time=cfg['stage_limit'],
+                     day=business_day(now))
+        state.pop('pending', None)
+        state.pop('last_choice', None)
+        battle = user.get('battle_session')
+        if battle and battle.get('common', {}).get('type') == 1003:
+            battle['period_expired'] = True
+    if previous is None or start >= previous:
+        state.update(period_start=start, period_end=end)
     state.setdefault('bosses', {})
     state.setdefault('serial', 0)
-    day = business_day(int(time.time()) if now is None else now)
+    day = business_day(now)
     elapsed = max(0, day - state.get('day', day))
     for field, limit in (('layer_reset_time', cfg['layer_limit']), ('stage_reset_time', cfg['stage_limit'])):
         state[field] = min(limit, state.get(field, limit) + elapsed * cfg['recover'])
-    state['day'] = day
+    state['day'] = max(day, state.get('day', day))
     return state
 
 
@@ -97,7 +134,7 @@ def abyss_data(user: dict) -> dict:
             'history_max_layer': state['history_max_layer'], 'layer_reset_time': state['layer_reset_time'],
             'stage_reset_time': state['stage_reset_time'],
             'last_version_max_unlock_layer': 1 if user.get('account_template') == 'normal' else len(layers),
-            'refresh_timestamp': int(time.time()) + 7 * 86400,
+            'refresh_timestamp': state['period_end'],
             'layer_info_list': layers, 'got_layer_reward_list': list(user.get('abyss_rewards', []))}
 
 
@@ -131,7 +168,8 @@ def prepare_abyss_battle(user: dict, common: dict) -> dict:
         _, previous = _stage(pending['stage_id'])
         _sync_teams(user, previous[1], _boss(user, previous)['teams'])
         state.pop('last_choice', None)
-    return {'serial': state['serial'], 'layer': layer['level'], 'stage': deepcopy(stage)}
+    return {'serial': state['serial'], 'period_start': state['period_start'],
+            'layer': layer['level'], 'stage': deepcopy(stage)}
 
 
 def _sync_teams(user: dict, stage_id: int, teams: list) -> None:
@@ -179,9 +217,11 @@ def settle_abyss_battle(user: dict, battle: dict, seconds: int) -> None:
 
 
 def validate_abyss_settlement(user: dict, battle: dict) -> None:
-    """重置后的旧战斗与缺少路线信息的旧会话不得重新写回进度。"""
+    """校验期次和路线序号, 旧会话及跨期战报不得重新写回进度."""
     snapshot = battle.get('abyss')
-    if not snapshot or snapshot['serial'] != abyss_state(user)['serial']:
+    state = abyss_state(user)
+    if (not snapshot or snapshot.get('serial') != state['serial']
+            or snapshot.get('period_start') != state['period_start']):
         raise ValueError('深阱路线已重置，请重新进入关卡')
 
 

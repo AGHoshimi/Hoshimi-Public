@@ -87,6 +87,7 @@ STAGE_CONFIGS = {
     37: 'BattleClubActivityCfg', 46: 'BattleClubActivitySPCfg',
     34: 'BattleActivityRaceStageCfg',
     58: 'BattleKagutsuchiStageCfg',
+    59: 'BattleNewWarChessStageCfg',
     83: 'BattleGodEaterDailyMonsterCfg',
     28: 'BattleLeviathanGamesCfg', 29: 'BattleCrosswaveCfg',
     39: 'BattleSoloSlayerCfg',
@@ -110,6 +111,14 @@ STAGE_CONFIGS = {
     61: 'BattleActivityRouletteCfg',
     65: 'BattleActivityCelebrationCfg',
     69: 'BattleActivityReforgeCfg',
+    30: 'BattleActivityPtStageCfg',
+    49: 'BattleActivityPtStageV2NormalCfg',
+    50: 'BattleActivityPtStageV2ChallengeCfg',
+    26: 'BattleLimitedCalculationStageCfg',
+    38: 'BattleQuickTrainingCfg',
+    81: 'BattleDodgeBarrageCfg',
+    25: 'BattleArtifactCfg',
+    71: 'BattleSwimsuitCfg',
 }
 
 
@@ -152,7 +161,16 @@ def stage_config(stage_type: int, stage_id: int) -> dict:
     name = STAGE_CONFIGS.get(stage_type)
     if name is None:
         return {}
-    if stage_type in (602, 87, 84, 71):
+    if stage_type == 25:
+        from .artifact_battle import artifact_battle_stage_id
+        stage_id = artifact_battle_stage_id(stage_id)
+    if stage_type == 26:
+        from .historical_challenges import historical_challenge_stage_id
+        stage_id = historical_challenge_stage_id(stage_id)
+    if stage_type in (30, 49, 50):
+        from .historical_pt import historical_pt_stage_id
+        stage_id = historical_pt_stage_id(stage_type, stage_id)
+    if stage_type in (602, 87, 84, 70):
         from .resident_battle import resident_stage_id
         stage_id = resident_stage_id(stage_type, stage_id)
     if stage_type == 11:
@@ -288,7 +306,7 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
             snowball = prepare_snowball_battle(user, common)
         if common['type'] == 64:
             from .india_nian import prepare_india_nian_battle
-            actual_dest = prepare_india_nian_battle(user, common)
+            actual_dest, india_nian_period = prepare_india_nian_battle(user, common)
         if common['type'] == 66:
             from .sp_hero_challenge import prepare_sp_challenge_battle
             sp_day, sp_slot = prepare_sp_challenge_battle(user, common)
@@ -302,6 +320,20 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
             if c['type'] != 8:
                 raise ValueError('当前机会不是节奏玩法')
             actual_dest = c['params'][0]
+        if common['type'] == 81:
+            from .dodge_barrage import prepare_dodge_barrage
+            prepare_dodge_barrage(user, common)
+        if common['type'] == 25:
+            from .artifact_battle import prepare_artifact_battle
+            prepare_artifact_battle(user, common)
+        if common['type'] == 71:
+            from .swimsuit_battle import prepare_swimsuit_battle
+            prepare_swimsuit_battle(user, common)
+        if common['type'] in (26, 38):
+            from .historical_challenges import prepare_historical_challenge
+            challenge_entry = prepare_historical_challenge(user, common)
+            if common['type'] == 38:
+                actual_dest = challenge_entry['stage']
         if common['type'] == 61:
             from .activity_pt_scroll import validate_activity_pt_scroll_stage
             activity_stage = validate_activity_pt_scroll_stage(user, common)
@@ -311,6 +343,12 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
             cfg = stage_config(common['type'], actual_dest)
     if not cfg:
         raise ValueError('关卡不存在或尚未实现对应玩法')
+    if common['type'] in (30, 49, 50):
+        from .historical_pt import historical_pt_config
+        cfg = historical_pt_config(user, common, cfg)
+    if common['type'] == 59:
+        from .new_warchess import prepare_new_chess_battle
+        prepare_new_chess_battle(user, common)
     if common['type'] == 58:
         from .kagutsuchi import prepare_kagutsuchi_battle
         cfg = {**cfg, **prepare_kagutsuchi_battle(user, common)}
@@ -393,9 +431,20 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
             member = trial_battle_hero(hero_id)
             if not member:
                 raise ValueError('试用角色不存在')
+        elif hero_type == 3 and common['type'] in (32, 33):
+            from .user_storage import get_user_manager
+            provider = get_user_manager().read_social_user(guild_context['assist']['uid'])
+            if not provider:
+                raise ValueError('助战成员不存在')
+            source = next((row for row in hero_info_data(provider)['hero_info_list']
+                           if row['hero_base_info']['id'] == hero_id), None)
+            if not source:
+                raise ValueError('助战角色资料缺失')
+            member = owned_battle_hero(source, equipment_data(provider)['equip_list'], servant_data(provider)['servant_list'])
+            member['hero_type'] = 3
         elif hero_type == 1 and hero_id in by_id:
             member = owned_battle_hero(by_id[hero_id], equipment, servants)
-        elif common['type'] in (71, 72, 73, 74, 75) and hero_type == 1 and hero_id in {
+        elif common['type'] in (70, 72, 73, 74, 75) and hero_type == 1 and hero_id in {
                 h[1] for h in cfg.get('hero_list', []) if h[0]}:
             member = trial_battle_hero(hero_id)
             if not member:
@@ -422,6 +471,8 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
               'reported': None, 'settlement': None, 'max_times': max_times}
     if common['type'] in (32, 33, 37, 46):
         battle['guild_battle'] = guild_context
+    if common['type'] == 69:
+        battle['reforge_revision'] = user['reforge'].get('revision', 0)
     if common['type'] == 14:
         from .legacy_matrix import bind_legacy_matrix_battle
         bind_legacy_matrix_battle(user, battle)
@@ -431,6 +482,9 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
     if common['type'] == 15:
         from .legacy_warchess import bind_chess_battle
         bind_chess_battle(user, battle)
+    if common['type'] == 59:
+        from .new_warchess import bind_new_chess_battle
+        bind_new_chess_battle(user, battle)
     if common['type'] == 56:
         battle['sail_serial'] = sail_serial
     if common['type'] in (19, 45, 1009):
@@ -443,6 +497,8 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
         battle['tower_game'] = tower_game
     if common['type'] == 44:
         battle['world_boss'] = world_boss
+    if common['type'] == 64:
+        battle['india_nian_period'] = india_nian_period
     if common['type'] == 27:
         battle['solo_challenge'] = solo
     if common['type'] in (11, 35):
@@ -530,6 +586,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
         raise ValueError('战斗 ID 不匹配')
     if battle.get('period_expired'):
         raise ValueError('玩法周期已刷新，请重新进入战斗')
+    if battle['common']['type'] == 59:
+        from .new_warchess import validate_new_chess_battle
+        validate_new_chess_battle(user, battle)
     if battle['common']['type'] == 18:
         from .demon_challenge import validate_demon_challenge
         validate_demon_challenge(user, battle)
@@ -614,7 +673,26 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
         difficulty = str(battle['final_difficulty'])
         if battle.get('final_reset', 0) != user.get('mythic_final_resets', {}).get(difficulty, 0):
             raise ValueError('终末黑区队伍已重置，请重新开战')
+    if battle['common']['type'] in (30, 49, 50):
+        from .historical_pt import validate_historical_pt
+        validate_historical_pt(user, battle)
+    if battle['common']['type'] in (26, 38):
+        from .historical_challenges import validate_historical_challenge
+        validate_historical_challenge(user, battle)
+    if battle['common']['type'] == 81:
+        from .dodge_barrage import validate_dodge_barrage
+        validate_dodge_barrage(user, battle)
+    if battle['common']['type'] == 25:
+        from .artifact_battle import validate_artifact_battle
+        validate_artifact_battle(user, battle)
+    if battle['common']['type'] == 71:
+        from .swimsuit_battle import validate_swimsuit_battle
+        validate_swimsuit_battle(user, battle)
     if battle['settlement'] is not None:
+        if battle['common']['type'] == 81 and before is not None:
+            from .dodge_barrage import dodge_barrage_pushes
+            from .activity_data import build_available_activities
+            before.extend(dodge_barrage_pushes(user, build_available_activities(), battle))
         if battle['common']['type'] == 62:
             from .attribute_arena import settle_attribute_arena
             settle_attribute_arena(user, battle, False, {})
@@ -631,6 +709,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
         battle['reported'] = report
     if report is None:
         raise ValueError('尚未收到战斗结果')
+    if battle['common']['type'] == 52:
+        from .polyhedron_game import _validate_polyhedron_report
+        _validate_polyhedron_report(report)
     result = min(report['result'], 3)
     info = report['info']
     common = battle['common']
@@ -703,6 +784,11 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
     if common['type'] == 15 and 'chess_chapter' in battle:
         from .legacy_warchess import settle_chess_battle
         settle_chess_battle(user, battle, result, info)
+    if common['type'] == 59:
+        from .new_warchess import settle_new_chess_battle
+        pushes = settle_new_chess_battle(user, battle, result, info)
+        if before is not None:
+            before.extend(pushes)
     if common['type'] == 67 and win:
         from .challenge_data import check_core_team
         check_core_team(user, common, victory=True)
@@ -726,7 +812,13 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
         score = complete_solo_heart_battle(user, solo_difficulty, result, info)
         if score is not None and before is not None:
             before.append((75005, {'score': score}))
-    seconds = info['2'] // 1000 if '2' in info else max(0, int(time.time()) - battle['started'])
+    elapsed = info.get('2')
+    if common['type'] == 52 and (type(elapsed) is not int or elapsed < 0):
+        elapsed = None
+    if common['type'] == 52:
+        seconds = elapsed // 1000 if elapsed is not None else max(0, int(time.time()) - battle['started'])
+    else:
+        seconds = info['2'] // 1000 if '2' in info else max(0, int(time.time()) - battle['started'])
     if common['type'] == 78:
         from .rogue_team import complete_rogue_battle
         complete_rogue_battle(user, battle, seconds)
@@ -768,7 +860,7 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
             achieved = value >= need
         stars.append({'star_id': index, 'now_progress': value, 'need_progress': need,
                       'is_achieve': int(win and achieved)})
-    progress_dest = (battle['config']['id'] if common['type'] in (20, 21, 27, 34, 35, 43, 44, 56, 62, 65) or (common['type'] == 74 and common['dest'] == 0)
+    progress_dest = (battle['config']['id'] if common['type'] in (20, 21, 27, 34, 35, 38, 43, 44, 56, 62, 65) or (common['type'] == 74 and common['dest'] == 0)
                      else common['dest'])
     key = f"{common['type']}:{progress_dest}"
     if common['type'] == 100:
@@ -782,6 +874,12 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
     if common['type'] == 34:
         from .activity_race import complete_activity_race
         complete_activity_race(user, battle, result, info, times)
+    if common['type'] in (26, 38):
+        from .historical_challenges import complete_historical_challenge
+        complete_historical_challenge(user, battle, progress)
+    if common['type'] == 81:
+        from .dodge_barrage import complete_dodge_barrage
+        complete_dodge_barrage(user, battle, progress)
     if win:
         cost = battle_cost_for(user, common['type'], progress_dest, battle['config'])
         exp = battle_exp_reward(battle['config'], cost, times)
@@ -812,9 +910,11 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
         if common['type'] == 23:
             from .first_pass import complete_first_pass_battle
             complete_first_pass_battle(user, battle)
-        if common['type'] == 69 and win:
+        if common['type'] == 69:
             from .reforge import complete_reforge_battle
-            complete_reforge_battle(user, battle, seconds)
+            page = complete_reforge_battle(user, battle, seconds)
+            if before is not None:
+                before.append((84027, page))
         if common['type'] == 60:
             from .destroy_box import complete_destroy_box_battle
             complete_destroy_box_battle(user, battle)
@@ -891,9 +991,13 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
             drop_times = int(progress['clear_times'] == times)
         drop_table = drop_config(drop_id)
         for index in range(drop_times):
-            if common['type'] == 34 and drop_table.get('base_drop') and (index or progress['clear_times'] > times):
+            if common['type'] in (25, 30, 34, 49, 50) and drop_table.get('base_drop') and (index or progress['clear_times'] > times):
                 drop_table = {**drop_table, 'base_drop': []}
-            drop_runs.append(roll_drops(drop_table, 1))
+            run = roll_drops(drop_table, 1)
+            if common['type'] == 71:
+                from .swimsuit_battle import limit_swimsuit_rewards
+                run = limit_swimsuit_rewards(user, battle, run)
+            drop_runs.append(run)
     gains = [gain for run in drop_runs for gain in run] + resident_rewards
     if gains:
         grant_rewards(user, gains)
@@ -925,4 +1029,13 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
                            for index, run in enumerate(drop_runs, 1)]
                           if drop_runs else [{'battle_times': times, 'gain_list': []}]),
         'hero_id_list': reported_heroes or [h['hero_id'] for h in common['hero_list'] if h['hero_id']]}}
+    if common['type'] == 81:
+        from .dodge_barrage import dodge_barrage_pushes, update_dodge_barrage_tasks
+        from .activity_data import build_available_activities
+        update_dodge_barrage_tasks(user)
+        if before is not None:
+            before.extend(dodge_barrage_pushes(user, build_available_activities(), battle))
+    if common['type'] == 71 and win:
+        from .swimsuit_battle import complete_swimsuit_tasks
+        complete_swimsuit_tasks(user, battle)
     return battle['settlement']

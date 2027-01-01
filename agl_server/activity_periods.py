@@ -1,5 +1,6 @@
 """GM 全局固定周期设置及账号到期重置，不使用查询时滑动的截止时间。"""
 
+from copy import deepcopy
 import time
 
 from . import user_storage
@@ -148,17 +149,48 @@ def refresh_periods(user: dict, manager=None, now=None) -> bool:
                 reset_period(user, key)
         markers[key] = marker
         changed = True
-    return changed
+    from .guild_mail import _settle_assists
+    guild = user.get('local_guild')
+    if isinstance(guild, dict):
+        from .guild_members import _member_post
+        from .activity_data import _guild_boss_windows
+        if guild.get('post') == 4 and _member_post(guild, now) == 3:
+            guild['post'] = 3
+            changed = True
+        active = next(row for row in _guild_boss_windows(now) if row['state'])
+        if markers.get('guild_boss') != active['stop_time']:
+            markers['guild_boss'] = active['stop_time']
+            changed = True
+    return _settle_assists(user, now) or changed
+
+
+def append_safe_period_pushes(target: list[tuple], user: dict, label: str, build) -> None:
+    """单个可选周期页面生成失败时回滚账号改动并跳过, 避免无关协议断线."""
+    backup = deepcopy(user)
+    try:
+        target.extend(build())
+    except (StopIteration, KeyError, ValueError, TypeError, IndexError) as error:
+        user.clear()
+        user.update(backup)
+        print(f"[活动周期] 跳过增量推送 周期={label} 原因={error}")
 
 
 def period_pushes(user: dict, previous: dict) -> list[tuple]:
-    """仅下发标记改变的周期活动，避免重发账号或邮箱初始化。"""
+    """仅下发标记改变的周期活动, 单个不兼容页面跳过并记录, 不阻断当前请求."""
     from .gm_activity_reset import activity_pushes
     current = user.get('activity_periods', {})
     before = previous.get('activity_periods', {})
     changed = [key for key in PERIOD_NAMES if current.get(key) != before.get(key)]
-    return [*period_activity_pushes(changed),
-            *(push for key in changed for push in activity_pushes(user, key))]
+    pushes = []
+    if before.get('guild_boss') and current.get('guild_boss') != before['guild_boss']:
+        from .activity_data import _guild_boss_windows
+        pushes.extend((11003, dict(activity=row)) for row in _guild_boss_windows(int(time.time())))
+    if not changed:
+        return pushes
+    append_safe_period_pushes(pushes, user, '倒计时', lambda: period_activity_pushes(changed))
+    for key in changed:
+        append_safe_period_pushes(pushes, user, key, lambda key=key: activity_pushes(user, key))
+    return pushes
 
 
 def period_activity_pushes(activities) -> list[tuple]:
