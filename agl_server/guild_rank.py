@@ -1,4 +1,4 @@
-"""单人公会的古远虚影当期成员榜."""
+"""公会的古远虚影当期成员榜."""
 
 from .mult_heart_demon import current_edition, demon_catalog
 
@@ -21,7 +21,19 @@ def _guild_rank_team(user: dict, difficulty: int, heroes: list) -> list:
 
 
 def _guild_rank(user: dict, request: dict) -> dict:
-    """仅从本人的当期已保存战绩选最高分, 同分取高难度, 不初始化挑战状态."""
+    """按当前公会成员的当期最高分排序, 同分按 UID 稳定展示."""
+    from .guild_members import guild_members
+    rows = []
+    for member in guild_members(user):
+        rows.extend(_member_rank(member, request)['rank_list'])
+    rows.sort(key=lambda row: (-row['score'], row['user_id']))
+    for rank, row in enumerate(rows, 1):
+        row['rank'] = rank
+    return dict(result=0, rank_list=rows)
+
+
+def _member_rank(user: dict, request: dict) -> dict:
+    """每位成员取当期最高分, 同分取高难度."""
     if (type(request.get('rank_id')) is not int or request['rank_id'] != 7
             or type(request.get('children_id')) is not int or request['children_id'] != 0):
         raise ValueError('本地公会排名分组无效')
@@ -55,7 +67,7 @@ def _guild_rank(user: dict, request: dict) -> dict:
     heroes = _guild_rank_team(user, difficulty, record.get('heroes'))
     stage = dict(stage_id=0, team_info_list=[dict(index=1, hero_info_list=heroes)])
     row = dict(user_id=user['uid'], score=best_score, difficulty=difficulty, rank=1,
-               nick=user.get('nick', user['account']), portrait=user.get('icon', 1084),
+               nick=user.get('nick', ''), portrait=user.get('icon', 1084),
                frame=user.get('icon_frame', 2001), timestamp=timestamp, stage_team_list=[stage],
                extra_info=[], static_info=dict(clear_time=0, hit_num=0))
     return dict(result=0, rank_list=[row])

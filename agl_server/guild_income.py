@@ -1,4 +1,4 @@
-"""单人公会的任务收益与周结算, 不涉及个人背包."""
+"""公会成员的任务收益与周结算, 不涉及个人背包."""
 
 from functools import lru_cache
 
@@ -64,7 +64,38 @@ def _guild_income(guild: dict, day: int) -> dict:
     return dict(page, level=level, member_count_limit=_income_levels()[level - 1]['capacity'])
 
 
-def _credit_guild_income(guild: dict, rewards: list[dict], day: int) -> None:
+class _SharedIncome:
+    """请求内的会长账本副本, 只在个人奖励与回包全部就绪后提交."""
+    def __init__(self, guild: dict):
+        self.before = guild
+        self.after = guild.copy()
+
+
+def _credit_guild_income(user: dict, rewards: list[dict], day: int) -> None:
+    """经验和结晶共用会长周限, 活跃度只记入完成任务的成员."""
+    from .local_guild import _guild
+    from .user_storage import get_user_manager
+    guild = _guild(user)
+    if not guild:
+        raise ValueError('公会成员身份无效')
+    if guild['owner_id'] == user['uid']:
+        _credit_ledger(guild, rewards, day)
+        return
+    personal = [r for r in rewards if r['id'] == 52003]
+    shared = [r for r in rewards if r['id'] != 52003]
+    if shared:
+        change = user.get('_guild_income')
+        if change is None:
+            leader = get_user_manager().read_social_user(guild['owner_id'])
+            change = _SharedIncome(leader['local_guild'])
+        _credit_ledger(change.after, shared, day)
+        if change.after != change.before:
+            user['_guild_income'] = change
+    if personal:
+        _credit_ledger(guild, personal, day)
+
+
+def _credit_ledger(guild: dict, rewards: list[dict], day: int) -> None:
     """按本批入账前的等级封顶, 全部校验通过后同时更新收益与可用结晶."""
     from .local_guild import _welfare_balance
 

@@ -45,7 +45,9 @@ def _stage_team(stage: int, teams: list) -> dict:
 
 def _abyss_scores(account: dict) -> dict:
     """取本主题有已提交战果的最高层, 不计待保存首领、已重置关卡或历史奖励层."""
-    from .abyss import abyss_catalog
+    from .abyss import abyss_catalog, abyss_current_period
+    if not abyss_current_period(account):
+        return {}
     progress = account.get('battle_progress', {})
     bosses = account.get('abyss', {}).get('bosses', {})
     for layer in reversed(abyss_catalog()['layers']):
@@ -163,7 +165,7 @@ def _common_board(user: dict, rank: int) -> tuple:
 
 
 def local_rank_request(user: dict, command: int, request: dict) -> dict:
-    """按本地同榜成绩生成全榜版本、分页和本人摘要, 单人公会只展示本人."""
+    """按本地同榜成绩生成全榜版本、分页和本人摘要, 公会榜按当前成员筛选."""
     from .local_rank_activity import _activity_board
     guild = command in (33300, 33302)
     if command in (69000, 69002, 33300):
@@ -183,7 +185,8 @@ def local_rank_request(user: dict, command: int, request: dict) -> dict:
     if not children or len(children) != len(set(children)) or not set(children).issubset(available):
         return dict(result=1)
     groups = {child: [] for child in children}
-    accounts = (user,) if guild else rank_accounts(user, False)
+    from .guild_members import guild_members
+    accounts = guild_members(user) if guild else rank_accounts(user, False)
     for account in accounts:
         try:
             scores = read(account)

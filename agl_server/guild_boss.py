@@ -7,7 +7,8 @@ import time
 from .activity_data import build_available_activities
 from .battle_rewards import inventory_pushes
 from .gameplay_protocol import read_client_data
-from .guild_income import _credit_guild_income
+from .guild_income import _SharedIncome, _credit_guild_income
+from .guild_members import _member_post, club_id, guild_members
 from .item_catalog import give_items
 from .local_guild import _guild, _guild_page
 from .local_social import public_profile
@@ -24,8 +25,9 @@ def _rules() -> dict:
     local settings=require('GameSetting')
     local pre=require('ClubBossPreposeCfg')
     local bosses=require('ClubBossIdCfg')
-    local result={daily=pre[1].personal_reward,levels={},targets={},limits={},
+    local result={daily=pre[1].personal_reward,levels={},targets={},limits={},stages=require('BattleClubBossPreposeCfg').all,
         attempts=settings.club_boss_prepose_max.value[1],prepare=settings.club_boss_point_cal_pre_stage.value,
+        assist=settings.club_boss_assist.value,assistCap=settings.club_boss_assist_reward_max.value[1],
         challenge=settings.club_boss_point_cal.value}
     for _,id in ipairs(pre.all) do result.limits[id]=pre[id].point_max end
     for _,id in ipairs(bosses.all) do
@@ -51,7 +53,7 @@ def _grant_guild_rewards(user: dict, pairs: list, now: int) -> list:
         target = income if item in (52001, 52002, 52003) else items
         target.append(dict(id=item, num=count))
     if income:
-        _credit_guild_income(guild, income, business_day(now))
+        _credit_guild_income(user, income, business_day(now))
         pushes.append(_guild_page(user, guild))
     if items:
         give_items(user, items)
@@ -91,7 +93,92 @@ def _boss_state(guild: dict, cycle: int, now: int) -> dict:
         if not isinstance(rows, list) or any(not isinstance(row, dict) or any(
                 type(row.get(k)) is not int or not 0 <= row[k] < 2**32 for k in fields) for row in rows):
             raise ValueError('联合攻坚记录无效')
+    if not state.get('pre_info'):
+        stages = _rules()['stages']
+        count = len(_rules()['limits'])
+        offset = cycle // 604800 * count
+        state['pre_info'] = [dict(level_id=i + 1, stage_id=stages[(offset + i) % len(stages)], score=0)
+                             for i in range(count)]
     return state
+
+
+def _blocked_this_week(user: dict, now: int) -> bool:
+    """退出后当周禁止重新参战与领取联合攻坚奖励."""
+    exited = user.get('guild_exit_at', 0)
+    return bool(exited and (business_day(exited) - 4) // 7 == (business_day(now) - 4) // 7)
+
+
+def _select_boss(state: dict, difficulty: int, boss: int) -> None:
+    """切换目标清除旧成绩和词缀, 保留当期领奖记录与前置进度."""
+    if (state['difficulty'], state['boss']) != (difficulty, boss):
+        state.update(difficulty=difficulty, boss=boss, score=0, damage=0, timestamp=0)
+        state.pop('heroes', None)
+        state.pop('affx_list', None)
+
+
+def _apply_boss_settings(state: dict, shared: dict) -> None:
+    """成员和继任会长使用同一份首领设置, 只继承公共解锁记录."""
+    _select_boss(state, shared['difficulty'], shared['boss'])
+    state['cleared'] = shared['cleared'].copy()
+    state['affx_list'] = shared.get('affx_list', [])
+
+
+def _record_clear(user: dict, state: dict, now: int) -> None:
+    """成员完成最后一击时, 随战果原子提交会长保管的永久解锁记录."""
+    from .user_storage import get_user_manager
+    difficulty = state['difficulty']
+    if difficulty in state['cleared']:
+        return
+    state['cleared'].append(difficulty)
+    owner = user['local_guild']['owner_id']
+    if owner == user['uid']:
+        return
+    change = user.get('_guild_income')
+    if change is None:
+        change = _SharedIncome(get_user_manager().read_social_user(owner)['local_guild'])
+    shared = _boss_state(change.after, state['cycle'], now)
+    if shared['boss'] != state['boss'] or shared['difficulty'] != difficulty:
+        raise ValueError('联合攻坚目标已变更')
+    if difficulty not in shared['cleared']:
+        shared['cleared'].append(difficulty)
+        change.after['boss'] = shared
+        user['_guild_income'] = change
+
+
+def _current_boss(guild: dict, cycle: int, now: int) -> dict:
+    """按会长当前难度开战, 个人日次数、奖励和最高分仍在各自账号保存."""
+    from .user_storage import get_user_manager
+    state = _boss_state(guild, cycle, now)
+    if 'joined' in guild:
+        leader = get_user_manager().read_social_user(guild['owner_id'])
+        shared = _boss_state(leader['local_guild'], cycle, now)
+        _apply_boss_settings(state, shared)
+    return state
+
+
+def _boss_progress(user: dict, state: dict, now: int) -> tuple:
+    """按同一期首领和难度合并个人最高伤害及前置积分, 奖励标记不共享."""
+    rows = []
+    total = 0
+    pre = [dict(row, score=0) for row in state['pre_info']]
+    limits = _rules()['limits']
+    for member in guild_members(user):
+        other = _boss_state(member['local_guild'], state['cycle'], now)
+        for row in other['pre_info']:
+            slot = row['level_id']
+            if 1 <= slot <= len(limits):
+                for target in pre:
+                    if target['level_id'] == slot and target['stage_id'] == row['stage_id']:
+                        target['score'] = min(limits[slot - 1], target['score'] + row['score'])
+        if other['difficulty'] != state['difficulty'] or other['boss'] != state['boss']:
+            continue
+        total += other['damage']
+        if other['score']:
+            rows.append(dict(id=member['uid'], base_info=public_profile(member), score=other['score'],
+                             hero_type_info=other.get('heroes', []), timestamp=other['timestamp'],
+                             member_post=_member_post(member['local_guild'], now)))
+    rows.sort(key=lambda row: (-row['score'], row['id']))
+    return min(total, _rules()['levels'][state['difficulty'] - 1]['hp']), pre, rows
 
 
 def _claim(state: dict, request: dict, level: dict, percent: int) -> tuple:
@@ -129,30 +216,33 @@ def guild_boss_request(user: dict, command: int, request: dict) -> tuple:
     guild = _guild(user)
     if not guild:
         return dict(result=6001), [], []
-    if command != 33004 and request['club_id'] != guild['owner_id']:
+    if command != 33004 and request['club_id'] != club_id(guild):
         return dict(result=6029), [], []
     now = int(time.time())
+    if _blocked_this_week(user, now):
+        return dict(result=6043), [], []
     active, cycle = _window(now)
     if command == 33004 and active != 102:
         return dict(result=6044), [], []
     if not active:
         return dict(result=6045), [], []
-    state = _boss_state(guild, cycle, now)
+    if command == 33004 and guild['owner_id'] != user['uid']:
+        return dict(result=6007), [], []
+    state = _current_boss(guild, cycle, now)
     levels = _rules()['levels']
     level = levels[state['difficulty'] - 1]
-    percent = min(100, state['damage'] * 100 // level['hp'])
+    damage, pre, rows = _boss_progress(user, state, now)
+    percent = damage * 100 // level['hp']
+    if percent == 100 and state['difficulty'] not in state['cleared']:
+        state['cleared'].append(state['difficulty'])
     if command == 33000:
-        info = dict(boss_tempalte_id=state['boss'], difficulty=state['difficulty'], total_damage=state['damage'],
+        info = dict(boss_tempalte_id=state['boss'], difficulty=state['difficulty'], total_damage=damage,
                     collective_damage_award=percent, personal_score=state['score'], cleared_difficulty_list=state['cleared'],
                     collective_damage_award_admitted=state['team'], personal_score_award_admitted=state['personal'])
         return dict(result=0, info=info, day_first_clear_prepose=int(state['count'] > 0),
                     day_clear_prepose_times=state['count'], day_first_clear_award_admitted=state['daily'],
-                    pre_info=state.get('pre_info', []), affx_list=state.get('affx_list', [])), [], []
+                    pre_info=pre, affx_list=state.get('affx_list', [])), [], []
     if command == 33006:
-        rows = []
-        if state['score']:
-            rows.append(dict(id=user['uid'], base_info=public_profile(user), score=state['score'],
-                             hero_type_info=state.get('heroes', []), timestamp=state['timestamp'], member_post=1))
         return dict(result=0, info_list=rows), [], []
     pushes = []
     if command == 33004:
@@ -160,10 +250,8 @@ def guild_boss_request(user: dict, command: int, request: dict) -> tuple:
         if not 1 <= difficulty <= len(levels) or difficulty != 1 and not any(
                 levels[d - 1]['unlock'] == difficulty for d in state['cleared']):
             return dict(result=5), [], []
-        state['difficulty'] = difficulty
         bosses = levels[difficulty - 1]['bosses']
-        if state['boss'] not in bosses:
-            state['boss'] = bosses[0]
+        _select_boss(state, difficulty, state['boss'] if state['boss'] in bosses else bosses[0])
     else:
         if request['type'] in (1, 2) and active != 103:
             return dict(result=6045), [], []

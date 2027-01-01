@@ -18,7 +18,7 @@ def _brief(info: dict) -> dict:
     return {'hero_id': base['id'], 'star': base['star'], 'using_skin': base['using_skin']}
 
 
-def _loadouts(target: dict, heroes: list[dict]) -> list[dict]:
+def foreign_loadouts(target: dict, heroes: list[dict]) -> list[dict]:
     """复用实际配装，外部客户端按模板编号查找刻印，忽略背包和预览字段。"""
     equipment = equipment_data(target)['equip_list']
     servants = servant_data(target)['servant_list']
@@ -53,7 +53,7 @@ def foreign_profile(user: dict, command: int, request: dict, online: bool) -> di
         oaths.append({'hero_id': hero_id, 'oath': state['oath'], 'nick': state['nick']})
     result = {'result': 0, 'user_id': uid, 'hero_oath_display': oaths}
     if command == 32020:
-        result['hero_list'] = _loadouts(target, heroes)
+        result['hero_list'] = foreign_loadouts(target, heroes)
         return result
 
     result.update(base_info=public_profile(target), sign=profile['sign'], level=target.get('level', 1),
