@@ -5,7 +5,7 @@ from .battle_rewards import drop_config, roll_drops
 from .resident_data import resident_state
 
 RESIDENT_STAGE_CONFIGS = {602: 'BattleSkuldStageCfg', 603: 'BattleHellaPinballStageCfg',
-    71: 'BattleWhackMoleStageCfg', 72: 'BattleActivityMonsterCosplayCfg', 73: 'BattleCatchDuckStageCfg', 74: 'BattleRhythmGameStageCfg',
+    70: 'BattleWhackMoleStageCfg', 72: 'BattleActivityMonsterCosplayCfg', 73: 'BattleCatchDuckStageCfg', 74: 'BattleRhythmGameStageCfg',
     84: 'BattleSeaWarfareStageCfg', 85: 'BattleSandPlayStageCfg',
     86: 'BattleOsirisGameStageCfg', 87: 'BattleSummerPubStageCfg',
     89: 'BattleAshShootStageCfg', 92: 'BattleHodurStageCfg', 75: 'BattleChessBoardCfg'}
@@ -15,7 +15,7 @@ def resident_stage_id(kind: int, dest: int) -> int:
     """溯梦和料理请求发送玩法编号，映射为实际战斗配置编号。"""
     if kind == 84:
         return next((c['stage_id'] for c in resident_rows('SeaWarfareStageCfg') if c['id'] == dest), dest)
-    if kind == 71:
+    if kind == 70:
         return next((c['stage_id'] for c in resident_rows('ActivityWhackMoleCfg') if c['id'] == dest), dest)
     for cfg in resident_rows('SkuldStageCfg' if kind == 602 else 'SummerPubLevelCfg'):
         if cfg['id'] == dest:
@@ -39,7 +39,7 @@ def complete_resident_battle(user: dict, battle: dict, seconds: int, info: dict 
     if kind in (84, 85):
         from .resident_world import world_battle_complete
         rewards.extend(world_battle_complete(user, kind, stage))
-    elif kind in (71, 72, 73, 75):
+    elif kind in (70, 72, 73, 75):
         from .resident_board import board_battle_complete
         board_battle_complete(user, kind, stage)
     elif kind == 74:

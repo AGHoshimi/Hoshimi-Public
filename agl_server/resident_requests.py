@@ -4,9 +4,9 @@ from copy import deepcopy
 
 from .resident_catalog import append_unique, resident_config
 from .resident_data import resident_state, resident_pushes
-from .resident_minigames import MINIGAME_COMMANDS, minigame_request, require_activity
+from .resident_minigames import MINIGAME_COMMANDS, minigame_request
 from .resident_rogue import ROGUE_COMMANDS, rogue_request, rogue_data
-from .resident_world import WORLD_COMMANDS, world_request
+from .resident_world import WORLD_COMMANDS, world_activity_open, world_request
 from .resident_board import BOARD_COMMANDS, board_request
 from .resident_autochess import AUTOCHESS_COMMANDS, auto_request
 from .resident_card import CARD_COMMANDS
@@ -19,7 +19,7 @@ RESIDENT_COMMANDS = ROGUE_COMMANDS | MINIGAME_COMMANDS | WORLD_COMMANDS | BOARD_
 
 
 def resident_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
-    """分发到明确实现的业务；未知请求仍由服务端原有失败分支处理。"""
+    """分发常驻玩法, 按活动保存箱庭地图并同步春节曲目进度."""
     if command in (69004, 69006):
         from .resident_hodur_rank import hodur_rank_request
         return hodur_rank_request(user, command, request), []
@@ -58,7 +58,8 @@ def resident_request(user: dict, command: int, request: dict) -> tuple[dict, lis
             89006: set(), 89008: set(), 89402: {89401}, 89404: {89401},
             89702: {89701}, 89704: {89701}, 89706: {89701}, 89708: {89701}}[command]
     elif command == 79602:
-        require_activity(request, 323641)
+        if not world_activity_open(request['activity_id']):
+            raise ValueError('箱庭地图活动未开放')
         rows = state['world'].setdefault(str(request['activity_id']), {})
         for row in request['stage_list']:
             cfg = resident_config('SandPlayMapCfg', row['stage_id'])
@@ -83,4 +84,11 @@ def resident_request(user: dict, command: int, request: dict) -> tuple[dict, lis
         row['opts'][str(request['opt']['key'])] = request['opt']['value']
     else:
         raise ValueError('常驻请求尚未实现')
-    return result, [(c, v) for c, v in resident_pushes(user) if c in commands] if commands else []
+    pushes = [(c, v) for c, v in resident_pushes(user) if c in commands] if commands else []
+    if command == 60054:
+        from .historical_challenges import historical_challenge_claim_pushes
+        pushes.extend(historical_challenge_claim_pushes(user, request.get('point_reward_id_list', [])))
+    if command == 61048 and request['id'] == 62:
+        from .resident_world import spring_world_pushes
+        pushes.extend(spring_world_pushes(user, 10114))
+    return result, pushes

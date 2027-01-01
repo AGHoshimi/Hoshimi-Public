@@ -20,7 +20,7 @@ def board_battle_complete(user: dict, kind: int, stage: int) -> None:
         return
     cfg = resident_config('ChessBoardChanceCfg', chance['chance_id'])
     actual_stage = resident_config('ActivityWhackMoleCfg', cfg['params'][0])['stage_id'] if cfg['type'] == 3 else cfg['params'][0] if cfg['params'] else 0
-    if {3: 71, 8: 74, 10: 75, 11: 72, 13: 73}.get(cfg['type']) == kind and actual_stage == stage and chance['is_unlock']:
+    if {3: 70, 8: 74, 10: 75, 11: 72, 13: 73}.get(cfg['type']) == kind and actual_stage == stage and chance['is_unlock']:
         run.setdefault('battle_wins', {})[str(cfg['id'])] = True
 
 

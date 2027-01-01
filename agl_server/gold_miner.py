@@ -1,10 +1,12 @@
 """荒野裂谷的捕食者选角、黄金矿工星级和累计抓取任务。"""
 
 from functools import lru_cache
+import json
 import time
 
 from .activity_data import build_available_activities
 from .battle_rewards import inventory_pushes
+from .client_text_assets import client_texts
 from .gameplay_protocol import read_client_data
 from .item_catalog import give_items
 from .regression import advance_regression_tasks
@@ -58,14 +60,39 @@ def gold_miner_pushes(user: dict, activities: list[dict]) -> list[tuple]:
     return [(87007, {'activity_id': ACTIVITY, 'data': {'role': saved.get('role', 0), 'info': info}})]
 
 
+@lru_cache(maxsize=8)
+def _stage_limits(stage_id: int) -> dict[int, int]:
+    """从匹配客户端的关卡文本统计可抓物件, 反弹装置不计入捕获清单."""
+    assets = client_texts(f'goldminerleveldata/{stage_id}.ys')
+    raw = assets.get(str(stage_id))
+    if raw is None:
+        raise ValueError('客户端缺少黄金矿工关卡文本')
+    level = json.loads(raw)
+    if (not isinstance(level, dict) or type(level.get('levelId')) is not int
+            or level['levelId'] != stage_id or not isinstance(level.get('fishes'), list)
+            or not level['fishes']):
+        raise ValueError('黄金矿工关卡文本无效')
+    limits = {}
+    props = _catalog()['props']
+    for item in level['fishes']:
+        key = item.get('fishId') if isinstance(item, dict) else None
+        if type(key) is not int or key != 7 and key not in props:
+            raise ValueError('黄金矿工关卡物件无效')
+        if key != 7:
+            limits[key] = limits.get(key, 0) + 1
+    return limits
+
+
 def _catches(request: dict, stage: dict, role: dict) -> dict:
-    """检查合并后的捕获清单，星级须在无加成和全程加成允许的分数区间内。"""
+    """按关卡限制捕获数量, 星级须在无加成和全程加成的分数区间内."""
     catches = {}
     score = 0
+    limits = _stage_limits(stage['id'])
     for item in request['prop_list']:
         key, amount = item['item_id'], item['num']
         prop = _catalog()['props'].get(key)
-        if not prop or not amount or key in catches:
+        if (not prop or type(amount) is not int or not 0 < amount <= limits.get(key, 0)
+                or key in catches):
             raise ValueError('黄金矿工捕获清单无效')
         catches[key] = amount
         score += prop['score'] * amount

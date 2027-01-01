@@ -9,9 +9,7 @@ from .activity_data import build_available_activities
 from .blood_card import _ACTIVITY, _VISIBLE, _catalog, _open, _owned, _restore
 from .gameplay_protocol import read_client_data
 from .item_catalog import give_items
-from .spring_stamp import stamp_task_open
-
-_DUEL_STAMP = 31002004
+from .spring_stamp import spring_progress, update_stamp_tasks
 
 _WIDTH = 5
 _HEIGHT = 3
@@ -255,7 +253,7 @@ def _end_turn(game: BloodCardDuel, stage: dict) -> tuple:
 
 
 def blood_duel_request(user: dict, current: BloodCardDuel | None, command: int, request: dict) -> tuple:
-    """结算时分别推进首通、盖章和预览胜场, 保持终局通知在最后并在写盘后结束对局."""
+    """胜场与首通独立保存, 箱庭、盖章和预览任务都在终局通知前同步."""
     response = {'result': 0}
     pushes = []
     if command == 68078:
@@ -306,23 +304,18 @@ def blood_duel_request(user: dict, current: BloodCardDuel | None, command: int, 
                 gains = give_items(updated, [{'id': i, 'num': n} for i, n in stage['rewards']])
                 pushes.insert(-1, (17023, {'normal_items': [
                     {'id': item['id'], 'num': updated['materials'][str(item['id'])]} for item in gains]}))
-        if won and stamp_task_open(_DUEL_STAMP):
-            from .gameplay_data import task_data
-            from .task_progress import advance_activity_task
-            entry = user.get('tasks', {}).get(str(_DUEL_STAMP), {})
-            wins = entry.get('progress', 0)
-            if wins < 4 and not entry.get('complete_flag'):
-                if updated is None:
-                    updated = deepcopy(user)
-                advance_activity_task(updated.setdefault('tasks', {}), _DUEL_STAMP, wins + 1)
-                pushes.insert(-1, (28001, task_data(updated)))
         if won:
+            from .gameplay_data import task_data
             from .preview_task import preview_task_progress_pushes
-            candidate = updated if updated is not None else deepcopy(user)
-            changes = preview_task_progress_pushes(user, candidate, duel_win=_ACTIVITY)
-            if changes:
-                updated = candidate
-                pushes[-1:-1] = changes
+            from .resident_world import spring_world_pushes
+            if updated is None:
+                updated = deepcopy(user)
+            # 用本局前的旧档下限补齐胜场, 避免首通重复计数.
+            updated['blood_card_wins'] = min(0xffffffff, spring_progress(user, 54037, _ACTIVITY) + 1)
+            if update_stamp_tasks(updated, build_available_activities()):
+                pushes.insert(-1, (28001, task_data(updated)))
+            pushes[-1:-1] = spring_world_pushes(updated, 10112, 10401, 10402, 10403, 10404)
+            pushes[-1:-1] = preview_task_progress_pushes(user, updated, duel_win=_ACTIVITY)
         if pushes[-1][0] == 68071:
             game = None
     else:

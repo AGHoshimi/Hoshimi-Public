@@ -1,4 +1,4 @@
-"""刺桐箱庭与春节红包、饭堂前置任务的脚本参数和进度持久化。"""
+"""刺桐与春节箱庭的主支线、脚本参数和玩法进度持久化."""
 
 import calendar
 from copy import deepcopy
@@ -8,27 +8,32 @@ import time
 from .activity_data import build_available_activities
 from .battle_rewards import grant_rewards, drop_config, roll_drops
 from .resident_catalog import resident_rows, resident_config, append_unique
+from .spring_stamp import spring_progress
 
 WORLD_COMMANDS = {28820, 28822, 28830, 28832}
 WORLD_ACTIVITY = 323641
 
 
-def world_catalog() -> tuple[dict, dict]:
-    """春节箱庭开放时才加载通往祈福树的主线，关闭时保留旧档。"""
+def world_activity_open(activity: int) -> bool:
+    """刺桐常驻, 春节地图和任务共用同一活动窗口."""
+    if activity != 313641:
+        return activity == WORLD_ACTIVITY
     now = int(time.time())
-    spring = any(row['activity_id'] == 313641 and row.get('template') == 364
-                 and row.get('state') == 1 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)
-                 for row in build_available_activities())
-    return _world_catalog(spring)
+    return any(row['activity_id'] == activity and row.get('template') == 364
+               and row.get('state') == 1 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)
+               for row in build_available_activities())
+
+
+def world_catalog() -> tuple[dict, dict]:
+    """春节箱庭开放时加载本期任务, 关闭时保留旧档."""
+    return _world_catalog(world_activity_open(313641))
 
 
 @lru_cache(maxsize=2)
 def _world_catalog(spring: bool) -> tuple[dict, dict]:
-    """按活动范围缓存刺桐及春节红包、饭堂需要的任务。"""
+    """按箱庭活动号缓存主线、支线和隐藏任务, 依配置保持先后顺序."""
     mains = {c['main_task_id']: c for c in resident_rows('SandplayTaskMainCfg')
-             if c['activity_id'] == WORLD_ACTIVITY or
-             (spring and c['activity_id'] == 313641 and
-              (10101 <= c['main_task_id'] <= 10107 or c['main_task_id'] == 10116))}
+             if c['activity_id'] == WORLD_ACTIVITY or spring and c['activity_id'] == 313641}
     tasks = {c['task_id']: c for c in resident_rows('SandplayTaskCfg') if c['main_task_id'] in mains}
     return mains, tasks
 
@@ -49,7 +54,7 @@ def world_condition(state: dict, condition_id: int) -> bool:
 
 
 def world_refresh(user: dict) -> dict:
-    """根据前置开放任务，饭堂按已完成的不同菜肴和春节时间条件更新。"""
+    """根据前置开放任务, 春节时间和小游戏进度仅从时间表与已保存的实绩恢复."""
     state = world_state(user)
     mains, tasks = world_catalog()
     for main_id, cfg in mains.items():
@@ -69,15 +74,18 @@ def world_refresh(user: dict) -> dict:
                                          else any(i in finished for i in previous))
             if unlocked and not any(r['id'] == task_id for r in main['task_list']):
                 main['task_list'].append({'id': task_id, 'progress': 0, 'status': 0})
-            if unlocked and task_id in (10106001, 10107001):
-                row = next(entry for entry in main['task_list'] if entry['id'] == task_id)
-                if task['condition'] == 310103:
-                    from .auto_cook import completed_dishes
-                    progress = completed_dishes(user)
-                else:
-                    unlock = calendar.timegm(task['additional_parameter']) - 8 * 3600
-                    progress = int(time.time() >= unlock)
-                row['progress'] = max(row['progress'], min(progress, task['need']))
+            if not unlocked or cfg['activity_id'] != 313641 or task['condition'] == 60:
+                continue
+            row = next(entry for entry in main['task_list'] if entry['id'] == task_id)
+            params = task['additional_parameter']
+            if task['condition'] == 61:
+                progress = int(time.time() >= calendar.timegm(params) - 8 * 3600)
+            elif task['condition'] == 50103:
+                from .resident_music import music_grade_task
+                progress = music_grade_task(user, params) if user.get('resident', {}).get('music') else 0
+            else:
+                progress = spring_progress(user, task['condition'], params[0] if params else 0)
+            row['progress'] = max(row['progress'], min(progress, task['need']))
     return state
 
 
@@ -86,6 +94,17 @@ def world_data(user: dict) -> dict:
     state = world_refresh(user)
     mains, _ = world_catalog()
     return {'quest_list': deepcopy([state['quests'][str(i)] for i in mains if str(i) in state['quests']])}
+
+
+def spring_world_pushes(user: dict, *quests: int) -> list:
+    """小游戏结算只推送已开放且进行中的相关箱庭任务."""
+    if not world_activity_open(313641):
+        return []
+    state = world_refresh(user)['quests']
+    mains, _ = _world_catalog(True)
+    rows = [state[str(key)] for key in quests if mains.get(key, {}).get('activity_id') == 313641
+            and state.get(str(key), {}).get('status') == 3]
+    return [(28803, {'quest_list': deepcopy(rows)})] if rows else []
 
 
 def world_task(user: dict, task_id: int) -> tuple[dict, dict]:
@@ -132,7 +151,7 @@ def world_battle_complete(user: dict, kind: int, stage: int) -> list:
 
 
 def world_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
-    """仅允许当前目录中的任务同步参数、提交、领奖或接取。"""
+    """按当前目录处理脚本、提交和领奖, 完成加成前置后立即结算饭堂旧速率."""
     state = world_refresh(user)
     mains, _ = world_catalog()
     response = {'result': 0}
@@ -187,7 +206,8 @@ def world_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
     else:
         raise ValueError('未知箱庭任务请求')
     pushes = [(28803, world_data(user)), (86035, world_sea_data(user))]
-    if command == 28820 and set(request['quest_id_list']).intersection((10105, 10106, 10107)):
-        from .auto_cook import auto_cook_pushes
-        pushes.extend(auto_cook_pushes(user, build_available_activities()))
+    if command == 28820 and any(mains[key]['activity_id'] == 313641 for key in ids):
+        from .auto_cook import auto_cook_pushes, _rules
+        if any(not boost['stage'] and boost['target'] in ids for boost in _rules()['boosts']):
+            pushes.extend(auto_cook_pushes(user, build_available_activities()))
     return response, pushes

@@ -42,8 +42,8 @@ def resident_state(user: dict) -> dict:
 
 
 def resident_pushes(user: dict) -> list[tuple]:
-    """登录下发已开放常驻的实际存档，避免页面访问未初始化的数据。"""
-    from .resident_world import world_data, world_sea_data
+    """登录按活动恢复常驻玩法和当前开放的箱庭地图."""
+    from .resident_world import world_activity_open, world_data, world_sea_data
     from .resident_board import board_history
     from .resident_monster import monster_data
     from .resident_board_data import board_state
@@ -80,7 +80,7 @@ def resident_pushes(user: dict) -> list[tuple]:
     for game_type in range(4):
         result.extend([(c, v) for c, v in autochess_pushes(user, game_type) if c not in (90080, 89201)])
     for cfg in resident_rows('SandPlayMapCfg'):
-        if cfg['activity_id'] == 323641:
+        if world_activity_open(cfg['activity_id']):
             result.append((79601, {'activity_id': cfg['activity_id'],
                 'stage_list': list(state['world'].get(str(cfg['activity_id']), {}).values())}))
     return [(c, deepcopy(v)) for c, v in result]

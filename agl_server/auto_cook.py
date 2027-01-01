@@ -135,7 +135,7 @@ def auto_cook_pushes(user: dict, activities: list[dict]) -> list:
 
 
 def auto_cook_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
-    """制作成功后刷新收益和箱庭进度，领取时将已累积报酬一次性转入余额。"""
+    """首次制作更新箱庭和盖章进度, 领取时将已累积报酬一次性转入余额."""
     now = int(time.time())
     stage = request.get('stage_id', 0)
     if not _open(build_available_activities(), now, stage) or not _done(user, 10105):
@@ -153,7 +153,11 @@ def auto_cook_request(user: dict, command: int, request: dict) -> tuple[dict, li
         pushes = [(86025, {'activity_id': _ACTIVITY, 'data': _page(user, state)})]
         if not count:
             from .resident_world import world_data
+            from .spring_stamp import update_stamp_tasks
             pushes.append((28803, world_data(user)))
+            if update_stamp_tasks(user, build_available_activities()):
+                from .gameplay_data import task_data
+                pushes.append((28001, task_data(user)))
         return {'result': 0}, pushes
     if request['activity_id'] != _ACTIVITY or not state['profit_num']:
         raise ValueError('暂无可领报酬')

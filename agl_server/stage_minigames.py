@@ -176,7 +176,7 @@ def _civilization_result(user: dict, request: dict, opened: set[int]) -> tuple[l
 
 
 def stage_minigame_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
-    """只写本玩法进度，任务奖励由 28010 的领取事务统一处理。"""
+    """珠绣按最高星数推进箱庭和盖章任务, 奖励由普通任务领取事务统一处理."""
     from .gameplay_data import client_catalog, task_data
     parent = SNAKE if command == 79511 else CIVILIZATION
     opened = _open(build_available_activities(), parent)
@@ -192,6 +192,11 @@ def stage_minigame_request(user: dict, command: int, request: dict) -> tuple[dic
         params = task.get('additional_parameter') or [0]
         value = progress.get((task['condition'], params[0]), 0)
         changed |= advance_activity_task(tasks, task['id'], min(value, task['need']))
+    if command == 79511:
+        from .resident_world import spring_world_pushes
+        from .spring_stamp import update_stamp_tasks
+        pushes.extend(spring_world_pushes(user, 10113))
+        changed |= update_stamp_tasks(user, build_available_activities())
     if changed:
         pushes.append((28001, task_data(user)))
     return {'result': 0}, pushes

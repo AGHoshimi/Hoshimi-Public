@@ -24,7 +24,7 @@ def update_board_tasks(user: dict) -> None:
 
 
 def update_resident_tasks(user: dict) -> None:
-    """按常驻成绩、经营关卡和小游戏记录恢复任务，组合任务只累计已领取的子任务。"""
+    """按常驻成绩和小游戏记录恢复任务, 春节音游按开放章节计入, 组合任务只累计已领奖项."""
     from .combine_game import combine_game_facts
     from .gameplay_data import client_catalog
     from .resident_data import resident_state
@@ -92,6 +92,9 @@ def update_resident_tasks(user: dict) -> None:
         elif kind == 423006:
             value = state['race'].get('challenge_total_score', 0)
         elif kind == 50103:
+            from .spring_stamp import STAMP_ACTIVITY, stamp_task_open
+            if cfg['activity_id'] == STAMP_ACTIVITY and not stamp_task_open(cfg['id']):
+                continue
             from .resident_music import music_grade_task
             value = music_grade_task(user, params)
         elif kind == 50104:

@@ -74,7 +74,8 @@ def hodur_rank_request(user: dict, command: int, request: dict) -> dict:
         raise ValueError('常驻排行榜分页无效')
     classic = activity == CLASSIC_RANK_ACTIVITY
     rows = []
-    accounts = (user,) if command == 33302 else rank_accounts(user, classic)
+    from .guild_members import guild_members
+    accounts = guild_members(user) if command == 33302 else rank_accounts(user, classic)
     for account in accounts:
         if classic:
             record = classic_best_record(account)

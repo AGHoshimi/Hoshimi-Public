@@ -126,7 +126,7 @@ def _settle(user: dict, season: dict, state: dict, request: dict, opened: dict) 
 
 
 def marble_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
-    """购买返回剩余材料，重置返回实际退还量，免费天赋由客户端重新激活。"""
+    """购买返回剩余材料, 重置退还已付费用, 研习关通关同步箱庭任务."""
     activity = request['activity_id']
     opened = _opened(build_available_activities())
     season = _catalog().get(activity)
@@ -138,6 +138,9 @@ def marble_request(user: dict, command: int, request: dict) -> tuple[dict, list]
         response, pushes = _settle(user, season, state, request, opened)
         if request['result'] == 1:
             archive[str(activity)] = state
+            if activity == 312791 and request['id'] == 4005:
+                from .resident_world import spring_world_pushes
+                pushes.extend(spring_world_pushes(user, 10109))
         return response, pushes
     talents = state.get('talents', [])
     available = state.get('value', 0)

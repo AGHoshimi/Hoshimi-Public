@@ -19,11 +19,16 @@ def music_data(music: dict) -> dict:
                                for row in music['challenge_info']]}
 
 
+def music_score_limit(total_score: int) -> int:
+    """配置按每个音符 100 分计算评价基准, PerfectPlus 每个音符最高 101 分."""
+    return total_score * 101 // 100
+
+
 def complete_music(user: dict, request: dict) -> dict:
-    """完成局的最高分与标记一起保存；未完成局不覆盖已完成成绩。"""
+    """保留含 PerfectPlus 加分的同局最高分和完成标记, 未完成局不覆盖已完成成绩."""
     cfg = resident_config('ActivityMusicCfg', request['id'])
     score, sign = request['score'], request['state']
-    if not 0 <= score <= cfg['total_score'] or sign not in (0, 1, 2, 3):
+    if not 0 <= score <= music_score_limit(cfg['total_score']) or sign not in (0, 1, 2, 3):
         raise ValueError('音游成绩无效')
     rows = resident_state(user)['music']['challenge_info']
     row = next((r for r in rows if r['id'] == cfg['id']), None)

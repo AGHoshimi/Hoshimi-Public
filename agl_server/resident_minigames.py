@@ -47,6 +47,7 @@ def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: 
     from .resident_combat import tactical_stage_count
     from .spring_games import paper_cut_score
     from .activity_matrix import activity_matrix_claim
+    from .historical_challenges import historical_challenge_points
     history, valid = point_reward_history(state['point_rewards'])
     if not valid:
         raise ValueError('积分领奖记录无效')
@@ -96,6 +97,8 @@ def claim_point_rewards(user: dict, state: dict, ids: list[int], *, board_only: 
         elif 81431 <= activity <= 81436:
             matrix, score = activity_matrix_claim(user, activity, item)
             matrix_claims.append((matrix, item))
+        elif (challenge_score := historical_challenge_points(user, activity)) is not None:
+            score = challenge_score
         elif cfg['need_item_id']:
             score = balances.get(cfg['need_item_id'], 0)
         elif activity in (PREHEAT, WELFARE):
