@@ -1,4 +1,4 @@
-"""旧版小游戏和塔罗签到的成绩, 升级及已配置奖励."""
+"""旧版小游戏和弹珠活动的成绩, 升级及兼容应答."""
 
 import time
 
@@ -6,10 +6,8 @@ from .activity_data import build_available_activities
 from .battle_rewards import inventory_pushes, spend_items
 from .item_catalog import give_items
 from .resident_catalog import resident_config, resident_rows
-from .server_clock import business_day
-from .sign_progress import _divine_sign
 
-LEGACY_ACTIVITY_COMMANDS = {65436, 79412, 79414, 83210, 83212, 86004}
+LEGACY_ACTIVITY_COMMANDS = {65436, 79412, 79414, 86004}
 
 
 def _open(activities: list, now: int) -> dict:
@@ -120,65 +118,27 @@ def _marbles_request(user: dict, command: int, request: dict, opened: dict) -> t
     return response, [], [(79411, page), *inventory_pushes(user)]
 
 
-def _tarot(user: dict, command: int, request: dict, now: int) -> tuple:
-    """只消费本业务日已配好奖励的牌面, 确认展示只移除展示标记."""
-    state = user.get('sign', {})
-    page = _divine_sign(state)
-    if not page or page['activity_id'] != request['activity_id']:
-        return dict(result=12000), [], []
-    if command == 83212:
-        if not page.get('is_show_card'):
-            return dict(result=5), [], []
-        page['is_show_card'] = False
-        return dict(result=0), [], [(83215, dict(divine_sign_info=page))]
-    index = request['index']
-    cards = page.get('card_id_list', [])
-    offer = state.get('divine_offer')
-    day = business_day(now)
-    if (not 1 <= index <= len(cards) or not cards[index-1] or page.get('is_show_card')
-            or business_day(page.get('last_sign_sec', 0)) >= day or not isinstance(offer, dict)
-            or offer.get('day') != day or offer.get('card_id') != cards[index-1]):
-        return dict(result=5), [], []
-    counters = ('acc_sign_cnt', 'monthly_sign_cnt', 'cycle_sign_cnt')
-    if any(page.get(key, 0) == 0xffffffff for key in counters):
-        raise ValueError('塔罗签到次数溢出')
-    items = offer.get('reward_list')
-    if not isinstance(items, list) or any(not isinstance(r, dict) or 'id' not in r or 'num' not in r for r in items):
-        raise ValueError('塔罗签到奖励无效')
-    rewards = give_items(user, items)
-    for key in counters:
-        page[key] = page.get(key, 0) + 1
-    page.setdefault('index_list', []).append(index)
-    page.update(last_sign_sec=now, is_show_card=True)
-    del state['divine_offer']
-    return dict(result=0, reward_list=rewards, timestamp=now), [], [(83215, dict(divine_sign_info=page)), *inventory_pushes(user)]
-
-
 def _blister_reward(user: dict, request: dict, opened: dict) -> tuple:
-    """检查旧版单关奖励的归属和领取标记, 禁止将累计任务奖励再次发放."""
+    """旧版 86004 只校验账号与开放活动并返回兼容成功, 不发放或记录奖励."""
     aid, stage = request['activity_id'], request['stage_id']
     response = dict(result=5, activity_id=aid)
-    cfg = resident_config('ActivityBubbleCfg', stage)
+    cfg = next((row for row in resident_rows('ActivityBubbleCfg') if row['id'] == stage), None)
+    if not cfg:
+        return response, [], []
     section = cfg['activity_id']
     parent = {283101: 283091, 283102: 283091, 3531001: 3530901, 3531002: 3530901}.get(section)
     if aid not in (parent, section) or opened.get(parent) != 309 or opened.get(section) != 310:
         response['result'] = 12000
         return response, [], []
-    saved = user.get('resident', {}).get('sidegames', {}).get('blister', {})
-    if (saved.get('activity_id', 283091) != parent or stage not in {int(i) for i in saved.get('finish_list', [])}
-            or stage in {int(i) for i in saved.get('reward_list', [])} or not cfg.get('reward_item_list')):
-        return response, [], []
-    items = give_items(user, [dict(id=i, num=n) for i, n in cfg['reward_item_list']])
-    saved.setdefault('reward_list', []).append(stage)
-    response.update(result=0, reward_list=items)
-    return response, [], inventory_pushes(user)
+    from .resident_sidegames import select_blister_activity
+    select_blister_activity(user, parent, source='player')
+    response.update(result=0, reward_list=[])
+    return response, [], []
 
 
 def legacy_activity_request(user: dict, command: int, request: dict) -> tuple:
     """按实际活动窗口处理旧客户端上报, 无关卡定义时仅更新已记录的最高成绩."""
     now = int(time.time())
-    if command in (83210, 83212):
-        return _tarot(user, command, request, now)
     opened = _open(build_available_activities(), now)
     if command == 86004:
         return _blister_reward(user, request, opened)

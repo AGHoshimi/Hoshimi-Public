@@ -7,8 +7,10 @@ import time
 from .activity_data import build_available_activities
 from .item_catalog import give_items
 from .gameplay_protocol import read_client_data
+from .tarot_sign import current_tarot_page, tarot_request
 
-SIGN_COMMANDS = {11010, 17028, 17030, 83216}
+TAROT_SIGN_COMMANDS = {83210, 83212, 83216}
+SIGN_COMMANDS = {11010, 17028, 17030} | TAROT_SIGN_COMMANDS
 
 
 def business_date():
@@ -52,37 +54,19 @@ def _ordinary_sign(activity_id: int) -> bool:
 
 
 def _divine_sign(state: dict) -> dict | None:
-    """仅恢复已保存的每日塔罗签到快照, 客户端初始化会直接读取前两个幸运日."""
-    page = state.get('divine_sign_info')
-    if not isinstance(page, dict) or type(page.get('activity_id')) is not int or page['activity_id'] != 3:
-        return None
-    for key in ('acc_sign_cnt', 'monthly_sign_cnt', 'cycle_sign_cnt', 'last_sign_sec'):
-        value = page.get(key, 0)
-        if type(value) is not int or not 0 <= value <= 0xffffffff:
-            return None
-    for key in ('is_show_card', 'auto_flag'):
-        if type(page.get(key, False)) is not bool:
-            return None
-    for key in ('lucky_index_list', 'card_id_list', 'index_list'):
-        values = page.get(key, [])
-        if not isinstance(values, list) or any(type(value) is not int or not 0 <= value <= 0xffffffff for value in values):
-            return None
-    lucky = page.get('lucky_index_list', [])
-    if len(lucky) < 2 or len(set(lucky)) != len(lucky):
-        return None
-    now = int(time.time())
-    if any(row['activity_id'] == 3 and row['state'] == 1 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)
-           for row in build_available_activities()):
-        return page
-    return None
+    """恢复已生成且仍有效的塔罗签到公开快照."""
+    return current_tarot_page(state, int(time.time()))
 
 
 def sign_pushes(user):
     """下发普通签到次数, 仅已有有效塔罗数据时追加独立快照."""
     state = initialize_sign(user)
     today = business_date()
+    version = state.get('version', 1)
+    if type(version) is not int or not 0 <= version <= 0xffffffff:
+        version = 1
     result = [(11013, {'year': today.year, 'month': today.month, 'day': today.day, 'sign_list': state['days']}),
-              (17027, {'version': 1, 'open_sign': state['open_sign'], 'login_days': state['login_days'], 'award_ids': state['award_ids']})]
+              (17027, {'version': version, 'open_sign': state['open_sign'], 'login_days': state['login_days'], 'award_ids': state['award_ids']})]
     opened = {a['activity_id'] for a in build_available_activities() if a['state'] == 1}
     for cfg in sign_catalog()['seven']:
         if cfg['id'] in opened and _ordinary_sign(cfg['id']):
@@ -94,33 +78,32 @@ def sign_pushes(user):
     return result
 
 
-def sign_request(user, command, request):
-    """塔罗开关只修改已有快照的偏好, 每日和累计领奖仍独立校验."""
-    if command == 83216:
-        page = _divine_sign(user.get('sign', {}))
-        if not page or request.get('activity_id') != page['activity_id'] or type(request.get('auto_flag')) is not bool:
-            raise ValueError('塔罗签到设置无效')
-        page['auto_flag'] = request['auto_flag']
-        return {'result': 0}
+def sign_operation(user, command, request):
+    """处理签到并返回响应与按序推送, 塔罗指令复用完整状态机."""
+    if command in TAROT_SIGN_COMMANDS:
+        return tarot_request(user, command, request)
     state = initialize_sign(user)
     today = business_date()
     if command == 17028:
         state['open_sign'] = True
-        return {'result': 0}
+        return {'result': 0}, []
     if command == 17030:
         ids = request['id_list']
         configs = {c['id']: c for c in sign_catalog()['accumulate']}
+        version = state.get('version', 1)
+        valid_version = type(version) is int and 0 <= version <= 0xffffffff
         if not ids or len(ids) != len(set(ids)):
             raise ValueError('累计签到奖励列表无效')
         rewards = []
         for item in ids:
             cfg = configs.get(item)
-            if not cfg or cfg['version'] != 1 or cfg['num'] > state['login_days'] or item in state['award_ids']:
+            if (not valid_version or not cfg or cfg['version'] != version
+                    or cfg['num'] > state['login_days'] or item in state['award_ids']):
                 raise ValueError('累计签到天数不足或奖励已领取')
             rewards.extend({'id': i, 'num': n} for i, n in cfg['reward'])
         rewards = give_items(user, rewards)
         state['award_ids'].extend(ids)
-        return {'result': 0, 'item': rewards}
+        return {'result': 0, 'item': rewards}, []
     aid = request['activity_id']
     if aid == 3:
         if today.day in state['days']:
@@ -133,6 +116,7 @@ def sign_request(user, command, request):
     else:
         cfg = next((c for c in sign_catalog()['seven'] if c['id'] == aid), None)
         if (not cfg or not _ordinary_sign(aid)
+                or user.get('level', 1) < cfg['limit_level']
                 or not cfg['config_list'] or aid not in {a['activity_id'] for a in build_available_activities() if a['state'] == 1}):
             raise ValueError('签到活动未开放')
         saved = state.setdefault('seven', {}).setdefault(str(aid), {'count': 0})
@@ -143,4 +127,9 @@ def sign_request(user, command, request):
         rewards = give_items(user, [{'id': reward[0], 'num': reward[1]}])
         import time
         saved.update(count=saved['count'] + 1, date=today.isoformat(), time=int(time.time()))
-    return {'result': 0, 'item_list': rewards}
+    return {'result': 0, 'item_list': rewards}, []
+
+
+def sign_request(user, command, request):
+    """保留只读取业务响应的旧调用形态, 生产分发使用 sign_operation."""
+    return sign_operation(user, command, request)[0]
