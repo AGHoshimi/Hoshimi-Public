@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from config import CLIENT_VERSION_NAME, HOTFIX_BASE_URL, STREAMING_ASSETS_DIR, RESOURCE_DOWNLOAD_URL, RESOURCE_DOWNLOAD_MODE
+from .client_menu_patch import menu_hotfix
 
 VOICE_HASH_PATTERN = re.compile(r'^voice_hash_([A-Za-z]{2,8})_(\d+)\.bytes$')
 RESOURCE_HASH_PATTERN = re.compile(r'^[0-9a-f]{32}\.ys$')
@@ -230,6 +231,7 @@ async def stream_remote_resource(filename: str, writer, range_header: str = '') 
 def build_update_response() -> dict:
     """根据本机资源清单生成安装版本与资源版本，避免下发过期的固定版本。"""
     manifest_bytes = (STREAMING_ASSETS_DIR / "AssetHash_Info.bytes").read_bytes()
+    manifest_bytes, _, _ = menu_hotfix(manifest_bytes, STREAMING_ASSETS_DIR)
     manifest = json.loads(manifest_bytes)
     app_version = str(manifest["appVersion"])
     build_code = str(manifest["buildCode"])
@@ -252,7 +254,7 @@ def build_update_response() -> dict:
             "forceUpdate": False,
             "fileSize": len(manifest_bytes),
             "disDate": 1700000000000,
-            "downloadUrl": RESOURCE_DOWNLOAD_URL.rstrip('/') + '/' if direct and update_type == 'noInstall' else HOTFIX_BASE_URL,
+            "downloadUrl": HOTFIX_BASE_URL,
             "platformType": "pc",
             "extraData": "",
             "assethash": assethash,
@@ -275,6 +277,13 @@ def read_hotfix_file(filename: str) -> bytes:
     """读取热更新文件，将版本化的资源清单请求映射到客户端现有清单。"""
     if '/' in filename or '\\' in filename or filename in ('.', '..'):
         raise ValueError('资源文件名无效')
+    if filename.startswith('assethash_') and filename.endswith('.bytes'):
+        manifest, _, _ = menu_hotfix((STREAMING_ASSETS_DIR / 'AssetHash_Info.bytes').read_bytes(), STREAMING_ASSETS_DIR)
+        return manifest
+    if RESOURCE_HASH_PATTERN.match(filename):
+        _, digest, bundle = menu_hotfix((STREAMING_ASSETS_DIR / 'AssetHash_Info.bytes').read_bytes(), STREAMING_ASSETS_DIR)
+        if filename == digest + '.ys':
+            return bundle
     if VOICE_LIST_PATTERN.match(filename):
         return _manifest_voice_package()
     matched = VOICE_HASH_PATTERN.match(filename)
