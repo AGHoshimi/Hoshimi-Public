@@ -556,10 +556,10 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
 
 
 def start_story(request: dict, user: dict | None = None) -> dict:
-    """无活动编号时优先匹配主线，再按章节识别常驻支线，始终校验剧情标记。"""
+    """无活动编号时优先匹配主线, 再按章节识别全部支线, 始终校验剧情标记."""
     kind = 601 if request.get('activity_id') else 1
     cfg = stage_config(kind, request['stage_id'])
-    if not cfg and kind == 1 and request['stage_id'] in progress_catalog()['standalone_subplots']:
+    if not cfg and kind == 1 and request['stage_id'] in progress_catalog()['subplot_stages']:
         kind = 601
         cfg = stage_config(kind, request['stage_id'])
     if not cfg:
@@ -1009,10 +1009,10 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
         if common['type'] == 77:
             drop_id = battle['summer_water']['drop']
         drop_times = times
-        if common['type'] == 601 and progress_dest in progress_catalog()['standalone_subplots']:
+        if common['type'] == 601 and progress_dest in progress_catalog()['subplot_stages']:
             drop_ids = battle['config'].get('drop_lib_id_list') or []
             if len(drop_ids) < 2:
-                raise ValueError('常驻支线缺少首通掉落配置')
+                raise ValueError('支线缺少首通掉落配置')
             drop_id = drop_ids[1]
             drop_times = int(progress['clear_times'] == times)
         drop_table = drop_config(drop_id)

@@ -37,9 +37,9 @@ def stage_progress(user: dict, stage_type: int, stage_ids: list, unlocked: bool 
 
 @lru_cache(maxsize=1)
 def progress_catalog() -> dict:
-    """读取角色归属、历战章节、无活动编号的支线关卡和主线星级条件。"""
+    """读取角色归属、历战章节、全部支线关卡和主线星级条件."""
     catalog = read_client_data('''(function()
-        local r={hero_teach={},tower={},story={},trial_heroes={},standalone_subplots={}}
+        local r={hero_teach={},tower={},story={},trial_heroes={},subplot_stages={}}
         local c=require('BattleHeroTeachStageCfg')
         for _,id in ipairs(c.all) do r.hero_teach[#r.hero_teach+1]=c[id] end
         -- 试用关与角色研习关的归属，供 3-3 等入口的“已体验”判断使用。
@@ -59,11 +59,13 @@ def progress_catalog() -> dict:
         local seen={}
         for _,id in ipairs(c.all) do
             if c[id].type==7 then r.tower[#r.tower+1]=c[id] end
-            if c[id].type==601 and c[id].activity_id==0 then
+            -- 剧情请求可省略活动编号, 支线归属只由章节类型和关卡成员决定.
+            if c[id].type==601 then
                 for _,stage in ipairs(c[id].section_id_list) do
                     local cfg=subplots[stage]
                     if cfg then
-                        r.standalone_subplots[#r.standalone_subplots+1]={id=stage,next_ids=cfg.next_unlock_id_list}
+                        local next_ids=type(cfg.next_unlock_id_list)=='table' and cfg.next_unlock_id_list or {}
+                        r.subplot_stages[#r.subplot_stages+1]={id=stage,next_ids=next_ids}
                     end
                 end
             end
@@ -79,13 +81,13 @@ def progress_catalog() -> dict:
         end
         return r
     end)()''')
-    catalog['standalone_subplots'] = {row['id']: row.get('next_ids') or []
-                                      for row in catalog['standalone_subplots']}
+    catalog['subplot_stages'] = {row['id']: row.get('next_ids') or []
+                                for row in catalog['subplot_stages']}
     return catalog
 
 
 def story_progress(user: dict) -> dict:
-    """恢复真实通关记录，常驻支线的后继关卡仅下发零次解锁行，不写入存档。
+    """恢复真实通关记录, 支线的后继关卡仅下发零次解锁行, 不写入存档.
 
     客户端按 ``clear_times`` 决定主线关卡显示的体力消耗：未通关显示配置消耗，
     通关后显示 0。普通账号的战斗关和决定出游结局的免费剧情按实际进度显示，
@@ -105,7 +107,7 @@ def story_progress(user: dict) -> dict:
         row['clear_times'] = max(seed, row['clear_times'])
         row['star_list'] = [int(i <= cfg['star_count'] and (not initial or row['star_list'][i - 1]))
                             for i in (1, 2, 3)]
-    subplots = progress_catalog()['standalone_subplots']
+    subplots = progress_catalog()['subplot_stages']
     unlocked = {}
     records = user.get('battle_progress', {})
     for key, saved in records.items():

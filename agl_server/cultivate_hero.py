@@ -122,17 +122,21 @@ def cultivate_updates(previous: dict, user: dict, hero_id: int) -> list[tuple]:
 
 
 def cultivate_daily_reset(previous: dict, user: dict) -> list[tuple]:
-    """在线跨业务日只刷新已领取过的培养日常。"""
-    period = previous.get('task_periods', {}).get('6')
-    if not previous.get('cultivate_hero') or period is None:
+    """只读生成跨日培养通知, 配置异常时跳过, 不复制或修改账号."""
+    try:
+        period = previous.get('task_periods', {}).get('6')
+        if not previous.get('cultivate_hero') or period is None:
+            return []
+        now = int(time.time())
+        day = business_day(now)
+        if day == period:
+            return []
+        return [(64083, {'activity_id': key, 'daily_pt_task_got_flag': _saved(user, game).get('day') == day})
+                for key, game in _open(build_available_activities(), now).items()
+                if _saved(previous, game).get('day') == period]
+    except (StopIteration, KeyError, ValueError, TypeError, IndexError) as error:
+        print(f"[活动周期] 跳过增量推送 周期=跨日培养 原因={error}")
         return []
-    now = int(time.time())
-    day = business_day(now)
-    if day == period:
-        return []
-    return [(64083, {'activity_id': key, 'daily_pt_task_got_flag': _saved(user, game).get('day') == day})
-            for key, game in _open(build_available_activities(), now).items()
-            if _saved(previous, game).get('day') == period]
 
 
 def cultivate_request(user: dict, command: int, request: dict) -> tuple[dict, list]:

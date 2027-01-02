@@ -52,13 +52,20 @@ def home_purchase_pushes(user: dict, result: dict) -> list[tuple] | None:
 
 @lru_cache(maxsize=1)
 def shop_catalog() -> dict:
-    """一次读取静态商品，避免登录按数千商品重复执行 Lua 查询。"""
+    """一次读取交易和库存实际使用的字段, 避免转换数千商品的界面说明."""
     return read_client_data('''(function()
         local r={}
+        local fields={'goods_id','shop_id','shop_refresh','refresh_cycle','limit_num',
+            'cost_id','cost','cost_id_2','cost_2','cheap_cost_id','cheap_cost',
+            'is_limit_time_discount','description','give_id','give','pre_goods_id'}
         for _,name in ipairs({'ShopCfg','ShopCfg2','ShopCfg3','ShopCfg4'}) do
             local c=require(name)
             for _,id in ipairs(c.all or {}) do
-                if c[id] then r[tostring(id)]=c[id] end
+                if c[id] then
+                    local row={}
+                    for _,field in ipairs(fields) do row[field]=c[id][field] end
+                    r[tostring(id)]=row
+                end
             end
         end
         return r
@@ -138,13 +145,44 @@ def _daily_refresh_count(user: dict, now: int) -> int:
     return state['count'] if state['day'] == day else 0
 
 
+@lru_cache(maxsize=1)
+def _stock_refresh_catalog() -> dict:
+    """库存只读取店铺归属和刷新周期, 首次打开无须加载全部商品价格与奖励."""
+    return read_client_data('''(function()
+        local result={}
+        for _,name in ipairs({'ShopCfg','ShopCfg2','ShopCfg3','ShopCfg4'}) do
+            local cfg=require(name)
+            for _,id in ipairs(cfg.all or {}) do
+                local row=cfg[id]
+                if row then result[tostring(id)]={row.shop_id or 0,row.refresh_cycle or 0} end
+            end
+        end
+        return result
+    end)()''')
+
+
+def _stock_refresh_cycle(good_id: int, shop_id: int) -> int:
+    """按交易目录相同的归属规则取刷新周期, 同调永久限购仍使用累计材料上限."""
+    if good_id >= 900000000:
+        return 0
+    row = _stock_refresh_catalog().get(str(good_id))
+    if not row:
+        return 0
+    if row[0] != shop_id and good_id not in SHOP_GOODS_NOREFRESH.get(shop_id, []) \
+            and good_id not in skin_shop_goods().get(shop_id, []):
+        return 0
+    if shop_id == 14 and good_id in module_shop_limits():
+        return 0
+    return row[1]
+
+
 def _shop_info(user: dict, shop_id: int, goods: list[int], now: int, deadlines: dict) -> dict:
-    """单店变化与全店初始化使用同一份购买次数、刷新次数和标记。"""
+    """单店变化与全店初始化共用购买次数和周期, 不加载无关的商品交易配置."""
     counts = user.get('shop_purchases', {}).get(str(shop_id), {})
     return {'shop_id': shop_id, 'is_need_tag': shop_id in user.get('shop_tags', []),
             'refresh_times': _daily_refresh_count(user, now) if shop_id == DAILY_SHOP else 0,
             'goods_list': [{'goods_id': gid, 'buy_times': counts.get(str(gid), 0),
-                            'next_refresh_timestamp': deadlines.get(shop_good(gid, shop_id).get('refresh_cycle'), 0)}
+                            'next_refresh_timestamp': deadlines.get(_stock_refresh_cycle(gid, shop_id), 0)}
                            for gid in goods]}
 
 

@@ -30,9 +30,18 @@ def account_query(user: dict, command: int, request: dict) -> tuple[dict | None,
     if command == 24010:
         return None, [(24009, story_progress(user)), (24017, chapter_reward_data(user))]
     if command == 13010:
-        return dict(result=0), [(13009, equipment_data(deepcopy(user)))]
+        # 刻印查询只会补齐背包刻印槽位, 其余账号字段保持只读.
+        snapshot = dict(user)
+        if 'equipment' in user:
+            snapshot['equipment'] = deepcopy(user['equipment'])
+        return dict(result=0), [(13009, equipment_data(snapshot))]
     if command in (20010, 20018):
-        stock = shop_stock(deepcopy(user))
+        # 库存刷新只修改限购次数和周期标记, 查询副本只隔离这两项.
+        snapshot = dict(user)
+        for key in ('shop_purchases', 'shop_periods'):
+            if key in user:
+                snapshot[key] = deepcopy(user[key])
+        stock = shop_stock(snapshot)
         if command == 20010:
             return dict(result=0), [(20009, stock)]
         for shop in stock['shop_item_list']:

@@ -1,12 +1,23 @@
 """使用当前客户端 protobuf 描述编码玩法数据，避免旧协议表漏字段。"""
 
 import json
+from functools import lru_cache
 
 from .proto_bridge import get_bridge
+from .entry_protocol import encode_entry_message
+
+
+_LUA_BYTES = tuple(f'\\{byte:03d}' for byte in range(256))
+
+
+@lru_cache(maxsize=2048)
+def _lua_short_string(value: str) -> str:
+    """复用短字段名的 UTF-8 转义, 缓存最多 2048 个短字符串."""
+    return '"' + ''.join(_LUA_BYTES[byte] for byte in value.encode('utf-8')) + '"'
 
 
 def lua_value(value) -> str:
-    """把协议数据转换为 Lua 字面量，字符串按 UTF-8 字节转义。"""
+    """把协议数据转换为 Lua 字面量, 字符串按 UTF-8 字节转义."""
     if value is None:
         return "nil"
     if isinstance(value, bool):
@@ -14,7 +25,9 @@ def lua_value(value) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, str):
-        return '"' + ''.join(f"\\{byte:03d}" for byte in value.encode('utf-8')) + '"'
+        if len(value) <= 128:
+            return _lua_short_string(value)
+        return '"' + ''.join(_LUA_BYTES[byte] for byte in value.encode('utf-8')) + '"'
     if isinstance(value, (list, tuple)):
         return '{' + ','.join(lua_value(item) for item in value) + '}'
     if isinstance(value, dict):
@@ -124,9 +137,13 @@ def _repair_chat_page_lengths(payload: bytes) -> bytes:
 
 
 def encode_message(command: int, values: dict, direction: str = 'sc') -> bytes:
-    """按描述递归编码，缺失的必填 uint64 使用数值零，避免把文本默认值交给编码器。"""
+    """按当前描述编码, 入口大列表直接生成 protobuf, 其他协议保留 Lua 校验."""
     if direction not in ('cs', 'sc'):
         raise ValueError('协议方向必须为 cs 或 sc')
+    if direction == 'sc':
+        encoded = encode_entry_message(get_bridge(), command, values, read_client_data)
+        if encoded is not None:
+            return encoded
     payload = get_bridge().run_lua_expr(f'''(function()
         local function fill(message, data)
             local descriptor = getmetatable(message)._descriptor

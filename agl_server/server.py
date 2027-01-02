@@ -704,8 +704,8 @@ def sync_activity_periods():
 
 
 def sync_session_periods(session, user):
-    """同步到期战斗及跨日培养状态，编码成功后再替换会话。"""
-    from .activity_periods import append_safe_period_pushes, period_pushes
+    """同步周期推送, 跨日培养只读检查, 全部编码成功后再替换会话."""
+    from .activity_periods import period_pushes
     pushes = period_pushes(user, session.user_data)
     previous = session.user_data.get('local_guild')
     guild = user.get('local_guild')
@@ -715,7 +715,7 @@ def sync_session_periods(session, user):
         pushes.append((31211, {}))
     if user.get('guild_assist_mail_id') and user['guild_assist_mail_id'] != session.user_data.get('guild_assist_mail_id'):
         pushes.append((30001, mail_brief(user)))
-    append_safe_period_pushes(pushes, user, '跨日培养', lambda: cultivate_daily_reset(session.user_data, user))
+    pushes.extend(cultivate_daily_reset(session.user_data, user))
     frames = b''.join(pack_ystcp(c, encode_message(c, v))
                       for c, v in pushes)
     session.user_data = user
