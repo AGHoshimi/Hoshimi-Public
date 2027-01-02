@@ -874,7 +874,7 @@ def _map_page(row: dict, board: tuple, cfg: dict) -> dict:
 
 
 def _move(row: dict, changes: dict, board: tuple, path: list, before: list) -> int:
-    """按路径逐步验证方向和通行性, 请求失败时由外层丢弃整个副本."""
+    """原地路径只确认交互准备, 实际移动逐格校验, 失败由外层丢弃副本."""
     if not path:
         return 6604
     if row['detector']:
@@ -883,7 +883,7 @@ def _move(row: dict, changes: dict, board: tuple, path: list, before: list) -> i
             pos = _position(point)
             if pos not in board[2]:
                 return 6602
-            if i == 0 and pos == last and len(path) > 1:
+            if i == 0 and pos == last:
                 continue
             if (pos[0] - last[0], pos[1] - last[1]) not in _STEPS:
                 return 6601
@@ -902,7 +902,9 @@ def _move(row: dict, changes: dict, board: tuple, path: list, before: list) -> i
         pos = _position(point)
         if pos not in board[2]:
             return 6602
-        if i == 0 and pos == last and len(path) > 1:
+        if i == 0 and pos == last:
+            if len(path) == 1:
+                return 0
             continue
         step = pos[0] - last[0], pos[1] - last[1]
         if step not in _STEPS:
