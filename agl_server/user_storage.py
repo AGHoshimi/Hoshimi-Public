@@ -58,6 +58,10 @@ class UserManager:
         CHAT_DIR.mkdir(parents=True, exist_ok=True)
         self._guild_recovery = False
         self._card_recovery = False
+        self._account_recovery = False
+        self._redeem_recovery = False
+        self._recover_redeem_change()
+        self._recover_account_change()
         self._recover_guild_change()
         self._recover_card_trade()
 
@@ -80,20 +84,29 @@ class UserManager:
             self.get_or_create_user(account="Developer", default_nick="Developer")
 
     def _load_json(self, path: Path, default: Any) -> Any:
+        """仅对缺失文件使用默认值, 损坏或不可读文件必须中止当前操作."""
+        if self._redeem_recovery:
+            self._recover_redeem_change()
+        if self._account_recovery:
+            self._recover_account_change()
         if self._guild_recovery:
             self._recover_guild_change()
         if self._card_recovery:
             self._recover_card_trade()
         try:
-            if path.exists():
-                with open(path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-        except Exception as e:
-            print(f"[存储错误] 加载 {path} 失败：{e}")
-        return default
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return default
+        except (OSError, ValueError) as error:
+            raise OSError(f'存档无法读取, 已停止操作: {path}') from error
 
     def _save_json(self, path: Path, data: Any):
         """原子保存并将写入失败交给调用方，避免向客户端报告虚假成功。"""
+        if self._redeem_recovery:
+            self._recover_redeem_change()
+        if self._account_recovery:
+            self._recover_account_change()
         if self._guild_recovery:
             self._recover_guild_change()
         if self._card_recovery:
@@ -112,6 +125,32 @@ class UserManager:
             print(f"[存储错误] 保存 {path} 失败：{e}")
             raise
 
+    def _recover_redeem_change(self):
+        """恢复固定兑换日志, 邮件与全服次数全部落盘后删除日志."""
+        self._redeem_recovery = False
+        path = DATA_DIR / 'redeem.pending'
+        try:
+            journal = self._load_json(path, None)
+            if journal is None:
+                return
+            if not isinstance(journal, dict):
+                raise ValueError('兑换恢复记录无效')
+            user, store = journal.get('user'), journal.get('store')
+            if not isinstance(user, dict) or not isinstance(store, dict):
+                raise ValueError('兑换恢复记录无效')
+            uid = user['uid']
+            if (type(uid) is not int or not 0 < uid < 2**63 or not isinstance(store.get('codes'), dict)
+                    or not isinstance(user.get('account'), str) or not user['account']):
+                raise ValueError('兑换恢复记录无效')
+            from .redeem_codes import validate_code_store
+            validate_code_store(store)
+            self._save_json(USERS_DIR / f'{uid}.json', user)
+            self._save_json(DATA_DIR / 'redeem-codes.json', store)
+            path.unlink()
+        except Exception as error:
+            self._redeem_recovery = True
+            raise OSError('兑换码事务恢复失败, 请检查存档目录') from error
+
     def get_meta(self) -> Dict[str, Any]:
         with self._lock:
             return self._load_json(META_FILE, {
@@ -124,8 +163,47 @@ class UserManager:
     def _save_meta(self, meta: Dict[str, Any]):
         self._save_json(META_FILE, meta)
 
+    def _save_new_account(self, user: dict, meta: dict):
+        """先记录新账号与索引, 写入中断后在下一次访问或启动时继续提交."""
+        self._save_json(DATA_DIR / 'account.pending', {
+            'user': user, 'meta': meta, 'previous_meta': self.get_meta(),
+        })
+        self._account_recovery = True
+        self._recover_account_change()
+
+    def _recover_account_change(self):
+        """恢复固定路径的新账号写入, 完成前禁止其他操作使用旧索引."""
+        self._account_recovery = False
+        path = DATA_DIR / 'account.pending'
+        try:
+            journal = self._load_json(path, None)
+            if journal is None:
+                if path.exists():
+                    raise ValueError('账号恢复记录无效')
+                return
+            user, meta, previous = journal['user'], journal['meta'], journal['previous_meta']
+            uid, account = user['uid'], user['account']
+            if (type(uid) is not int or not 0 < uid < 2**63 - 1
+                    or not isinstance(account, str) or not account
+                    or meta['accounts'].get(account) != uid
+                    or type(meta['next_uid']) is not int or meta['next_uid'] != uid + 1
+                    or not isinstance(meta['tokens'], dict) or not isinstance(previous, dict)):
+                raise ValueError('账号恢复记录无效')
+            user_file = USERS_DIR / f'{uid}.json'
+            current_meta = self._load_json(META_FILE, None)
+            if current_meta != previous and current_meta != meta:
+                raise ValueError('账号索引与恢复记录不一致')
+            if os.path.lexists(user_file) and self._load_json(user_file, None) != user:
+                raise ValueError('账号存档与恢复记录不一致')
+            self._save_json(user_file, user)
+            self._save_meta(meta)
+            path.unlink()
+        except Exception as error:
+            self._account_recovery = True
+            raise OSError('无法恢复未完成的账号创建, 请检查存档目录') from error
+
     def get_or_create_user(self, account: str, token: Optional[str] = None, default_nick: Optional[str] = None) -> Dict[str, Any]:
-        """恢复既有存档；普通新账号使用初始白号，Developer 保留开发模板。"""
+        """恢复已有账号或创建初始存档, 拒绝缺失的已登记存档和 UID 冲突."""
         with self._lock:
             meta = self._load_json(META_FILE, {
                 "next_uid": 10001,
@@ -139,8 +217,10 @@ class UserManager:
             if account in accounts:
                 uid = accounts[account]
                 user_file = USERS_DIR / f"{uid}.json"
-                user_data = self._load_json(user_file, None)
+                user_data = self._read_user(uid)
                 if user_data:
+                    if user_data.get('account') != account:
+                        raise OSError('账号索引与存档不匹配')
                     changed = False
                     if token and user_data.get("token") != token:
                         old_token = user_data.get("token")
@@ -152,11 +232,14 @@ class UserManager:
                     record_login(user_data, int(time.time()))
                     changed = True
                     if changed:
-                        self._save_meta(meta)
                         self._save_json(user_file, user_data)
+                        self._save_meta(meta)
                     return user_data
+                raise OSError('已登记账号的存档缺失或为空, 请检查存档')
 
             uid = meta.get("next_uid", 10001)
+            if type(uid) is not int or not 0 < uid < 2**63 - 1 or os.path.lexists(USERS_DIR / f'{uid}.json'):
+                raise ValueError('账号 UID 分配异常, 请检查存档')
             meta["next_uid"] = uid + 1
 
             if not token:
@@ -164,8 +247,7 @@ class UserManager:
             user_data = self._initial_account(uid, account, token, default_nick)
             accounts[account] = uid
             tokens[token] = uid
-            self._save_meta(meta)
-            self._save_json(USERS_DIR / f"{uid}.json", user_data)
+            self._save_new_account(user_data, meta)
             return user_data
 
     @staticmethod
@@ -200,6 +282,10 @@ class UserManager:
         if type(uid) is not int or not 0 < uid < 2**63:
             return None
         with self._lock:
+            if self._redeem_recovery:
+                self._recover_redeem_change()
+            if self._account_recovery:
+                self._recover_account_change()
             if self._guild_recovery:
                 self._recover_guild_change()
             if self._card_recovery:
@@ -216,7 +302,7 @@ class UserManager:
         """加载存档，备份修复通行证记录并补齐已保存等级对应的累计经验。"""
         with self._lock:
             user_file = USERS_DIR / f"{uid}.json"
-            user = self._load_json(user_file, None)
+            user = self._read_user(uid)
             if user:
                 from .account_defaults import restore_player_exp
                 from .passport_progress import passport_rewards
@@ -234,6 +320,18 @@ class UserManager:
                     self.save_user(user)
             return user
 
+    def _read_user(self, uid) -> Optional[dict]:
+        """在刷新或写回前核对文件名与存档 UID, 防止错误索引修改其他账号."""
+        text = str(uid)
+        digits = text[1:] if text.startswith('+') else text
+        if not digits.isascii() or not digits.isdecimal() or not 0 < int(digits) < 2**63:
+            raise OSError('账号 UID 格式无效')
+        user = self._load_json(USERS_DIR / f'{text}.json', None)
+        if user is not None and (not isinstance(user, dict)
+                or type(user.get('uid')) is not int or user['uid'] != int(digits)):
+            raise OSError('账号 UID 与存档不匹配')
+        return user
+
     @staticmethod
     def _validated_account(account: str, password: str) -> str:
         """校验电脑端登录和伴侣建号共用的账号名、密码。"""
@@ -245,7 +343,7 @@ class UserManager:
         return account
 
     def create_local_account(self, account: str, password: str) -> int:
-        """为伴侣分配普通账号，首次写入即绑定密码，不登录或覆盖已有账号。"""
+        """为伴侣分配普通账号, 校验 UID 范围且禁止覆盖已有文件."""
         account = self._validated_account(account, password)
         with self._lock:
             meta = self.get_meta()
@@ -253,15 +351,14 @@ class UserManager:
             if account.casefold() == 'developer' or account.casefold() in names:
                 raise ValueError('账号名已存在，请换一个账号名')
             uid = meta['next_uid']
-            if uid <= 10001 or (USERS_DIR / f'{uid}.json').exists():
+            if type(uid) is not int or not 10001 < uid < 2**63 - 1 or os.path.lexists(USERS_DIR / f'{uid}.json'):
                 raise ValueError('账号 UID 分配异常，请检查存档')
             user = self._initial_account(uid, account, '')
             user['password_auth'] = password_record(password)
             user['last_login_at'] = 0
             meta['accounts'][account] = uid
             meta['next_uid'] = uid + 1
-            self.save_user(user)
-            self._save_meta(meta)
+            self._save_new_account(user, meta)
             return uid
 
     def authenticate_uid_password(self, value: str, password: str) -> dict:
@@ -294,6 +391,8 @@ class UserManager:
             if not user:
                 user = self.get_or_create_user(account)
                 meta = self.get_meta()
+            if user.get('account') != account:
+                raise OSError('账号索引与存档不匹配')
             return self._login_with_password(meta, user, password)
 
     def _login_with_password(self, meta: dict, user: dict, password: str) -> dict:
