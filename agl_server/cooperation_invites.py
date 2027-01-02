@@ -3,9 +3,55 @@
 from .friends import friend_book, friend_lists
 from .local_social import public_profile
 from .user_storage import get_user_manager
+from . import user_storage
 
 _TYPES = (1, 2, 3)
 _RESTRICTIONS = 'cooperation_invite_restrictions'
+
+
+def cooperation_history(user: dict) -> list:
+    """共享记录优先于旧账号字段, 供近期玩家和邀请候选共同读取."""
+    manager = get_user_manager()
+    records = manager._load_json(user_storage.CHAT_DIR / 'cooperation.json', {})
+    return records.get(str(user['uid']), user.get('cooperation_recent', []))
+
+
+def record_cooperation_players(users: list[dict]) -> None:
+    """同房成员关系在一个文件内原子保存, 每人保留最近五十位玩家."""
+    import time
+
+    if len(users) < 2:
+        return
+    manager = get_user_manager()
+    with manager._lock:
+        records = manager._load_json(user_storage.CHAT_DIR / 'cooperation.json', {})
+        now = int(time.time())
+        for user in users:
+            peers = [dict(uid=peer['uid'], timestamp=now) for peer in users if peer['uid'] != user['uid']]
+            seen = {entry['uid'] for entry in peers}
+            previous = records.get(str(user['uid']), user.get('cooperation_recent', []))
+            records[str(user['uid'])] = (peers + [entry for entry in previous if entry['uid'] not in seen])[:50]
+        manager._save_json(user_storage.CHAT_DIR / 'cooperation.json', records)
+
+
+def can_receive_invitation(sender: dict, recipient: dict, kind: int) -> bool:
+    """按好友, 当前社团或近期同房关系验证来源与双向屏蔽."""
+    if kind not in _TYPES or kind in invite_restrictions(recipient):
+        return False
+    book = friend_book()
+    own, target = friend_lists(book, sender), friend_lists(book, recipient)
+    uid, peer = sender['uid'], recipient['uid']
+    if peer == uid or peer in own['blacklist'] or uid in target['blacklist']:
+        return False
+    if kind == 1:
+        return peer in own['friends']
+    if kind == 2:
+        from .local_guild import _guild
+        from .guild_members import club_id
+        first, second = _guild(sender), _guild(recipient)
+        return bool(first and second and club_id(first) == club_id(second)
+                    and first.get('generation', 0) == second.get('generation', 0))
+    return any(entry['uid'] == peer for entry in cooperation_history(sender))
 
 
 def invite_restrictions(user: dict) -> list[int]:
@@ -54,7 +100,7 @@ def _invite_friends(user: dict, online: set[int]) -> list[dict]:
 
 def recent_cooperation_players(user: dict) -> dict:
     """按本地协作记录顺序返回可见玩家的公开名片, 保留原协作时间, 不创建账号."""
-    history = user.get('cooperation_recent', [])
+    history = cooperation_history(user)
     if not isinstance(history, list):
         raise ValueError('近期协作记录无效')
     players = []
@@ -87,9 +133,21 @@ def recent_cooperation_players(user: dict) -> dict:
 
 
 def invite_candidates(user: dict, kinds: list[int], online: set[int]) -> dict:
-    """按请求顺序返回各来源，工会关闭且无协作记录时对应分组为空。"""
+    """按请求顺序返回好友, 已有社团与近期玩家的可见候选."""
     if not kinds or any(kind not in _TYPES for kind in kinds):
         raise ValueError('协作邀请来源无效')
-    groups = [{'type': kind, 'player_list': _invite_friends(user, online) if kind == 1 else []}
-              for kind in dict.fromkeys(kinds)]
+    groups = []
+    for kind in dict.fromkeys(kinds):
+        if kind == 1:
+            players = _invite_friends(user, online)
+        elif kind == 3:
+            players = recent_cooperation_players(user)['player_list']
+        else:
+            from .guild_members import guild_members
+            players = [dict(uid=peer['uid'], user_base_info=public_profile(peer),
+                            level=peer.get('level', 1), timestamp=peer.get('last_login_at', peer.get('created_at', 1)))
+                       for peer in guild_members(user) if peer['uid'] != user['uid']
+                       and can_receive_invitation(user, peer, kind)]
+        players = [dict(row, timestamp=0 if row['uid'] in online else row['timestamp']) for row in players]
+        groups.append({'type': kind, 'player_list': players})
     return {'result': 0, 'invite_list': groups}

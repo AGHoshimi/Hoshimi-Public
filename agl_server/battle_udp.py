@@ -9,9 +9,11 @@ from itertools import count
 class BattleUDP(asyncio.DatagramProtocol):
     """处理 KCP 握手、确认、重传和有序分片。"""
 
-    def __init__(self, handler):
+    def __init__(self, handler, tick_handler=None, disconnect_handler=None):
         """接收业务回调；每个连接独立维护收发序号。"""
         self.handler = handler
+        self.tick_handler = tick_handler
+        self.disconnect_handler = disconnect_handler
         self.channels = {}
         self.connections = count(1)
         self.transport = None
@@ -28,12 +30,18 @@ class BattleUDP(asyncio.DatagramProtocol):
             self.timer.cancel()
 
     def tick(self):
-        """重传未确认的段并回收长时间无数据的连接。"""
+        """推进协作帧, 清空各席位发送队列, 重传并回收失联通道."""
         now = time.monotonic()
+        if self.tick_handler is not None:
+            self.tick_handler(now)
         for address, channel in list(self.channels.items()):
             if now - channel['seen'] > 120:
+                if self.disconnect_handler is not None:
+                    self.disconnect_handler(channel['context'])
                 del self.channels[address]
                 continue
+            for packet in channel['context'].pop('outbox', []):
+                self.send_message(address, channel, packet)
             for sn, (packet, sent) in list(channel['pending'].items()):
                 if now - sent > 0.2:
                     self.transport.sendto(packet, address)
@@ -50,6 +58,8 @@ class BattleUDP(asyncio.DatagramProtocol):
                 remote, local = struct.unpack_from('<II', data, 1)
                 channel = self.channels.get(address)
                 if not channel or channel['remote'] != remote:
+                    if channel is not None and self.disconnect_handler is not None:
+                        self.disconnect_handler(channel['context'])
                     channel = {'remote': remote, 'local': next(self.connections), 'recv': 0, 'send': 0,
                                'buffer': {}, 'parts': [], 'pending': {}, 'seen': time.monotonic(), 'context': {}}
                     self.channels[address] = channel
@@ -61,6 +71,8 @@ class BattleUDP(asyncio.DatagramProtocol):
                 return
             channel['seen'] = time.monotonic()
             if kind == 3:
+                if self.disconnect_handler is not None:
+                    self.disconnect_handler(channel['context'])
                 self.channels.pop(address, None)
                 return
             if kind != 4:

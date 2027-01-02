@@ -6,7 +6,7 @@ from itertools import count
 import time
 
 from .battle_heroes import trial_battle_hero
-from .cooperation_invites import invite_restrictions
+from .cooperation_invites import invite_restrictions, can_receive_invitation, record_cooperation_players
 from .friends import friend_book, friend_lists
 from .gameplay_protocol import encode_message, read_client_data
 from .local_social import public_profile
@@ -43,6 +43,7 @@ class Room:
     available: int
     master: int
     players: dict[int, Player]
+    battle: object = None
 
     def snapshot(self, full: bool) -> tuple[int, bytes]:
         """成员或角色变化发送完整阵容, 准备, 点赞和房主变化只发房间字段."""
@@ -113,18 +114,10 @@ def _compatible(user: dict, players: dict[int, Player]) -> bool:
     return True
 
 
-def _can_invite(sender: int, recipient: dict) -> bool:
-    """邀请发出、恢复、接受和实际入房时都检查当前关系与接收偏好。"""
-    if 1 in invite_restrictions(recipient):
-        return False
+def _can_invite(sender: int, recipient: dict, kind: int) -> bool:
+    """邀请发出, 恢复, 接受和入房时重新验证来源关系."""
     source = get_user_manager().read_social_user(sender)
-    if not source:
-        return False
-    book = friend_book()
-    own = friend_lists(book, source)
-    target = friend_lists(book, recipient)
-    uid = recipient['uid']
-    return uid in own['friends'] and uid not in own['blacklist'] and sender not in target['blacklist']
+    return bool(source and can_receive_invitation(source, recipient, kind))
 
 
 def _invitation(player: Player, uid: int, now: int) -> Invitation | None:
@@ -145,7 +138,7 @@ def cooperation_login(user: dict) -> dict:
             continue
         for sender, player in room.players.items():
             invite = _invitation(player, user['uid'], now)
-            if invite and not invite.accepted and _can_invite(sender, user) and _compatible(user, room.players):
+            if invite and not invite.accepted and _can_invite(sender, user, invite.data['type']) and _compatible(user, room.players):
                 invites.append(invite.data)
     return {'type_list': invite_restrictions(user), 'invite_list': invites}
 
@@ -162,8 +155,12 @@ def _publish(room: Room, *, full: bool, entering: tuple = (), leaving: Player | 
         events.extend((room.players[uid].session, 37097, opened) for uid in entering)
     if leaving:
         events.append((leaving.session, 37099, encode_message(37099, {'reason': 330009 if kicked else 0})))
+    if entering:
+        record_cooperation_players([player.session.user_data for player in room.players.values()])
     if room.players:
         _rooms[room.number] = room
+        if room.battle is not None:
+            room.battle.room = room
     else:
         _rooms.pop(room.number, None)
     for uid in entering:
@@ -176,6 +173,8 @@ def _publish(room: Room, *, full: bool, entering: tuple = (), leaving: Player | 
 
 def _leave(room: Room, uid: int, kicked: bool = False) -> list:
     """离开时撤销本人的点赞, 房主由最早加入的剩余成员接任."""
+    from .cooperation_battle import leave_cooperation_battle
+    leave_cooperation_battle(room, uid)
     players = room.players.copy()
     leaving = players.pop(uid)
     for other, player in players.items():
@@ -201,7 +200,7 @@ def _match(player: Player, version: int) -> list:
     user = player.session.user_data
     uid = user['uid']
     for room in _rooms.values():
-        if (room.available == _PUBLIC and room.version == version and len(room.players) < _CAPACITY
+        if (room.battle is None and room.available == _PUBLIC and room.version == version and len(room.players) < _CAPACITY
                 and _compatible(user, room.players)):
             return _publish(replace(room, players=room.players | {uid: player}), full=True, entering=(uid,))
     for other, (wanted, peer) in _waiting.items():
@@ -217,6 +216,8 @@ def _join(session, request: dict) -> tuple[int, list]:
     room = _rooms.get(request['room_id'])
     if not room:
         return 6111, []
+    if room.battle is not None:
+        return 6103, []
     source = request['source']
     if request['battle_vs'] != room.version or source not in (0, 1):
         return 6103, []
@@ -225,7 +226,8 @@ def _join(session, request: dict) -> tuple[int, list]:
     uid = session.user_id
     if source == 1:
         now = int(time.time())
-        if not any((invite := _invitation(peer, uid, now)) and invite.accepted and _can_invite(sender, session.user_data)
+        if not any((invite := _invitation(peer, uid, now)) and invite.accepted
+                   and _can_invite(sender, session.user_data, invite.data['type'])
                    for sender, peer in room.players.items()):
             return 6125, []
     elif room.available != _PUBLIC:
@@ -245,20 +247,20 @@ def _invite(room: Room, sender: int, request: dict, online) -> tuple[int, list]:
         return 6114, []
     if len(room.players) == _CAPACITY:
         return 6120, []
-    if request['type'] != 1 or _room_of(uid) or uid in _waiting:
+    if request['type'] not in (1, 2, 3) or _room_of(uid) or uid in _waiting:
         return 6125, []
     recipients = [peer for peer in online if peer.user_id == uid and not peer.closed and not peer.writer.is_closing()]
     if not recipients:
         return 6104, []
     target = get_user_manager().read_social_user(uid)
-    if not target or not _can_invite(sender, target) or not _compatible(target, room.players):
+    if not target or not _can_invite(sender, target, request['type']) or not _compatible(target, room.players):
         return 6125, []
     player = room.players[sender]
     user = player.session.user_data
     now = int(time.time())
     if _invitation(player, uid, now):
         return 0, []
-    data = {'uid': sender, 'type': 1, 'user_base_info': public_profile(user), 'level': user.get('level', 1),
+    data = {'uid': sender, 'type': request['type'], 'user_base_info': public_profile(user), 'level': user.get('level', 1),
             'dest': _DEMO['dest'], 'battle_type': _DEMO['type'], 'activity_id': 0, 'room_id': room.number,
             'timestamp': now}
     body = encode_message(37103, {'invite': data})
@@ -274,7 +276,7 @@ def _accept(user: dict, sender: int) -> tuple[int, list]:
     if len(room.players) == _CAPACITY:
         return 6120, []
     invite = _invitation(room.players[sender], user['uid'], int(time.time()))
-    if not invite or not _can_invite(sender, user) or not _compatible(user, room.players):
+    if not invite or not _can_invite(sender, user, invite.data['type']) or not _compatible(user, room.players):
         return 6125, []
     invite.accepted = True
     return 0, []
@@ -297,8 +299,10 @@ def _chat(room: Room, user: dict, request: dict) -> tuple[int, list]:
 
 
 def _change_room(room: Room, uid: int, cmd: int, request: dict) -> tuple[int, list]:
-    """限制房主操作, 就绪和点赞由当前连接更新, 试玩房没有可分配的战斗服."""
+    """校验房主权限, 准备与阵容, 满员后分配同一场原生协作战斗."""
     player = room.players[uid]
+    if room.battle is not None:
+        return 6103, []
     if cmd in (37014, 37020, 37022, 37028) and uid != room.master:
         return 6112, []
     if cmd == 37014:
@@ -308,7 +312,8 @@ def _change_room(room: Room, uid: int, cmd: int, request: dict) -> tuple[int, li
             return 6115, []
         if len({peer.hero for peer in room.players.values()}) != len(room.players):
             return 6121, []
-        return 6105, []
+        from .cooperation_battle import start_cooperation_battle
+        return start_cooperation_battle(room)
     if cmd in (37020, 37022, 37034):
         target = request['uid']
         if target == uid:
@@ -349,7 +354,7 @@ def _change_room(room: Room, uid: int, cmd: int, request: dict) -> tuple[int, li
 
 
 def cooperation_request(session, cmd: int, request: dict, online) -> tuple[int, list]:
-    """校验试玩入口、所属连接和请求阶段，不创建联机战斗或结算数据。"""
+    """校验试玩入口, 所属连接和请求阶段, 投递已编码的房间与开战通知."""
     uid = session.user_id
     if cmd == 37112:
         for sender in set(request['uid_list']):
@@ -384,7 +389,7 @@ def cooperation_request(session, cmd: int, request: dict, online) -> tuple[int, 
     if not room or room.players[uid].session is not session:
         return 6102, []
     if cmd == 37018:
-        if request.get('battle_id'):
+        if request.get('battle_id', 0) != (room.battle.number if room.battle is not None else 0):
             return 6106, []
         return 0, _leave(room, uid)
     if cmd == 37110:
