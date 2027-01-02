@@ -24,8 +24,9 @@ ATTRIBUTE_BASE = {1: 3, 2: 500, 3: 3, 4: 30, 5: 3, 15: 5, 16: 3, 29: 1000, 30: 3
 
 @lru_cache(maxsize=1)
 def polyhedron_catalog() -> dict:
-    """读取本机可用路线层、关卡、奖励物品和天赋配置。"""
-    return read_client_data('''(function()
+    """读取本机多维规则, 为缺少原生多维配置的角色接入已验证试用配装."""
+    from .polyhedron_roster import extend_hero_catalog
+    catalog = read_client_data('''(function()
         local r={}
         for _,entry in ipairs({{'tiers','PolyhedronTierCfg'},{'stages','BattlePolyhedronStageCfg'},
             {'events','PolyhedronEventCfg'},{'artifacts','PolyhedronArtifactCfg'},
@@ -39,6 +40,8 @@ def polyhedron_catalog() -> dict:
         end
         return r
     end)()''')
+    extend_hero_catalog(catalog['heroes'])
+    return catalog
 
 
 def config_row(kind: str, item: int) -> dict:
@@ -147,8 +150,8 @@ SPECIAL_STAGE_IDS = {
 # 10001 类额外挑战（原货币/珍宝池）统一改成 A-02 护送；10002 末位 1/2 是计时，
 # 3/4 是六十怪击杀挑战。
 SPECIAL_TIME_EVENT_TAILS = {1, 2, 11, 12, 21, 22}
-# 保护 A-02 巡查机特殊关：奖励按 A-02 剩余生命比例结算。
-SPECIAL_ROBOT_IDS = {2019, 6098}
+# MatrixCondition 首次激活记 1, 条件失败时再记 1.
+SPECIAL_CONDITION_RECORD = 41
 SPECIAL_RETURN_KEY = 'polyhedron_special_return'
 BOSS_MEDICAL_EFFECT = 203
 
@@ -742,28 +745,29 @@ def apply_item(data: dict, item: dict) -> None:
     update_max_health(data)
 
 
-def _special_robot_health(report: dict | None, progress: dict) -> dict | None:
-    """只读取已知 NPC 在角色列表中的生命字段，不猜测未知字段的结构。"""
-    for row in ((report or {}).get('info') or {}).get('characters') or []:
-        identifier = int(row.get('1') or 0)
-        maximum = row.get('3')
-        current = row.get('2')
-        if (identifier in SPECIAL_ROBOT_IDS and type(maximum) is int and type(current) is int
-                and maximum > 0 and 0 <= current <= maximum):
-            return {'id': identifier, 'current': current, 'max': maximum,
-                    'ratio_permille': current * 1000 // maximum}
-    return None
+def _special_condition_count(info: dict) -> int:
+    """读取 14/15 配对的限制奖励记录, 缺少条件记录时不发额外奖励."""
+    ids, values = info.get('14', []), info.get('15', [])
+    if (not isinstance(ids, list) or not isinstance(values, list) or len(ids) != len(values)
+            or any(type(value) is not int or not 0 <= value <= 2147483647 for value in ids + values)
+            or len(set(ids)) != len(ids)):
+        raise ValueError('多维特殊挑战条件统计无效')
+    return dict(zip(ids, values)).get(SPECIAL_CONDITION_RECORD, 0)
 
 
-def _a02_reward_values(robot: dict | None) -> tuple[int, int, int | None]:
-    """A-02 奖励：金币满 600 每掉 1% 减 10；回血满 60% 每掉 1% 减 1%。"""
-    if (not robot or type(robot.get('max')) is not int or type(robot.get('current')) is not int
-            or robot['max'] <= 0 or not 0 <= robot['current'] <= robot['max']):
-        raise ValueError('A-02 战报缺少可确认的 NPC 生命，不能计算奖励')
-    maximum, current = robot['max'], robot['current']
-    health_percent = current * 100 // maximum
-    lost_percent = max(0, 100 - health_percent)
-    return max(0, 600 - 10 * lost_percent), max(0, 60 - lost_percent), health_percent
+def _limited_reward_choices(data: dict, event: dict, result: dict) -> list[dict]:
+    """10001 按 MatrixCondition 和事件配置发金币或珍宝, 不依赖 NPC 生命."""
+    if result.get('condition_count') != 1:
+        return []
+    choices = []
+    for params in event['params']:
+        if len(params) == 3 and params[0] == 1 and params[1] == 1 and params[2] > 0:
+            choices.append({'class': 1, 'params': list(params[1:])})
+        elif params == [6]:
+            choices.extend(_artifact_choices(data))
+        else:
+            raise ValueError('多维特殊挑战奖励配置无效')
+    return choices
 
 
 def _recruit_candidate_params(data: dict) -> list[int]:
@@ -1010,26 +1014,17 @@ def make_rewards(data: dict, user: dict | None = None,
         progress['stage']['save_point'] = 1
         progress['stage']['reward'] = {'round': 0, 'item_list': []}
         return
-    elif event_type in SPECIAL_GATE_TYPES:
+    elif event_type == 10001:
+        choices = _limited_reward_choices(data, event, special_result or {})
+    elif event_type == 10002:
         result_info = special_result or {}
         event_id = int(event['id'])
         mode = _special_mode(event_id)
         required = 'battle_ms' if mode == 'time' else 'kills'
-        if mode != 'a02' and (type(result_info.get(required)) is not int or result_info[required] < 0):
+        if type(result_info.get(required)) is not int or result_info[required] < 0:
             raise ValueError('多维特殊挑战缺少有效战绩，不能计算奖励')
-        robot = result_info.get('robot_health') or {}
         coin_reward = int(str(event_id)[-1]) in (1, 3)
-        if mode == 'a02':
-            # 保护 A-02：金币满值 600，A-02 每掉 1% 扣 10；
-            # 回血满值 60%，每掉 1% 扣 1%。
-            coin_amount, heal_percent, health_percent = _a02_reward_values(robot)
-            if coin_reward:
-                choices = [{'class': 1, 'params': [1, coin_amount]}]
-            else:
-                # 动态回血用 BLOOD 类型，客户端按 params[0] 千分比显示百分比；
-                # 旧写法 class=4/effect203 会被客户端固定显示成“医疗包 25%”。
-                choices = [{'class': 7, 'params': [heal_percent * 10]}]
-        elif mode == 'time':
+        if mode == 'time':
             remaining = max(0, 60 - result_info['battle_ms'] // 1000)
             elapsed = 60 - remaining
             # 一波 7 只、1 分钟计时：按剩余时间给，0:55 → 450 金币。
@@ -1055,6 +1050,8 @@ def make_rewards(data: dict, user: dict | None = None,
     progress['stage']['save_point'] = 2
     progress['stage']['reward'] = {'round': 1, 'item_list': choices}
     if not choices:
+        if event_type in SPECIAL_GATE_TYPES and user is not None and _restore_special_gate(data, user, legacy=True):
+            return
         # 1-1 整备奖励天然没有候选时直接进入下一层的门；异常节点则留在同一层。
         open_gates(data, progress['tier_id'] if event_type in SPECIAL_GATE_TYPES else None)
 
@@ -1100,12 +1097,14 @@ def polyhedron_end(user: dict, data: dict, success: bool) -> None:
 
 
 def _validate_polyhedron_report(report: dict) -> None:
-    """先检查战报容器和角色统计, 将可预期的坏数据转为业务错误."""
+    """在修改通关进度前校验角色和条件统计, 坏数据统一返回业务错误."""
     if not isinstance(report, dict) or type(report.get('result')) is not int or report['result'] not in (1, 2, 3):
         raise ValueError('多维战报结果无效')
     info = report.get('info')
     if not isinstance(info, dict):
         raise ValueError('多维战报统计无效')
+    if '14' in info or '15' in info:
+        _special_condition_count(info)
     characters = info.get('characters', [])
     if not isinstance(characters, list) or any(not isinstance(row, dict) for row in characters):
         raise ValueError('多维战报角色列表无效')
@@ -1118,7 +1117,7 @@ def _validate_polyhedron_report(report: dict) -> None:
 
 
 def settle_polyhedron(user: dict, battle: dict) -> None:
-    """校验成功后更新局内生命和保存点, 重复结算由战斗会话拦截."""
+    """校验战报后更新保存点, 击杀字段缺省按 protobuf 的零值结算."""
     data = polyhedron_data(user)
     progress = data['game']['progress']
     before_coins = coin_value(progress)
@@ -1135,11 +1134,10 @@ def settle_polyhedron(user: dict, battle: dict) -> None:
     special_result = None
     if report['result'] == 1 and event_row['event_type'] in SPECIAL_GATE_TYPES:
         info = report['info']
-        special_result = {'kills': info.get('11'), 'battle_ms': info.get('2'),
-                          'robot_health': _special_robot_health(report, progress)}
+        special_result = {'kills': info.get('11', 0), 'battle_ms': info.get('2')}
         mode = _special_mode(event_id)
         if mode == 'a02':
-            _a02_reward_values(special_result['robot_health'])
+            special_result['condition_count'] = _special_condition_count(info)
         else:
             required = 'battle_ms' if mode == 'time' else 'kills'
             if type(special_result[required]) is not int or special_result[required] < 0:

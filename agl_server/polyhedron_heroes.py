@@ -17,15 +17,19 @@ def restore_hero_templates(data: dict) -> None:
 
 
 def sync_unlocked_heroes(user: dict, data: dict) -> dict:
-    """补入账号新获得且有多维模板的角色，保留局内解锁与独立神格选择。"""
+    """开放全部多维配置角色, 为旧存档补齐解锁且保留已有神格选择."""
     from .polyhedron_game import polyhedron_catalog
-    supported = {h['id'] for h in polyhedron_catalog()['heroes']}
     rows = data['unlocked_hero_list']
     existing = {h['hero_id'] for h in rows}
+    owned = {}
     for hero in user.get('heroes', []):
-        if hero['id'] in supported and hero['id'] not in existing:
-            rows.append({'hero_id': hero['id'], 'astrolabe_id_list': list(hero.get('using_astrolabes', []))})
-            existing.add(hero['id'])
+        owned.setdefault(hero['id'], hero)
+    for config in polyhedron_catalog()['heroes']:
+        hero_id = config['id']
+        if hero_id not in existing:
+            hero = owned.get(hero_id, {})
+            rows.append({'hero_id': hero_id, 'astrolabe_id_list': list(hero.get('using_astrolabes', []))})
+            existing.add(hero_id)
     return data
 
 
