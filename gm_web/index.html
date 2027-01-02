@@ -92,6 +92,10 @@
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-mail"></use></svg>
         <span class="nav-text">邮件</span>
       </button>
+      <button type="button" class="nav-item" data-tab="redeem-codes" aria-pressed="false">
+        <svg class="nav-icon" aria-hidden="true"><use href="#icon-mail"></use></svg>
+        <span class="nav-text">兑换码</span>
+      </button>
       <button type="button" class="nav-item" data-tab="notices" aria-pressed="false">
         <svg class="nav-icon" aria-hidden="true"><use href="#icon-notice"></use></svg>
         <span class="nav-text">公告</span>
@@ -243,6 +247,58 @@
             </div>
           </div>
         </div>
+        <form id="gameplay-form" class="standard-form">
+          <h3 class="reference-title">玩法管理</h3>
+          <p class="panel-desc">仅提供决策指定的结构化调整. 每次写入会记录目标账号, 原值, 新值和来源.</p>
+          <div class="form-group">
+            <label class="form-label" for="gameplay-operation">管理动作</label>
+            <select id="gameplay-operation" name="operation" class="form-select" required>
+              <option value="summer_water">盛夏水枪期次与地图</option>
+              <option value="regression_grant">发放旧版回归资格</option>
+              <option value="marble_projection">切换轨道弹珠投影</option>
+              <option value="blister_projection">切换泡泡危机投影</option>
+            </select>
+          </div>
+          <div data-gameplay-fields="summer_water">
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label" for="summer-schedule">期次</label>
+                <select id="summer-schedule" name="schedule_id" class="form-select"></select>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="summer-map">地图覆盖</label>
+                <select id="summer-map" name="map_id" class="form-select"></select>
+              </div>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="summer-anchor">阶段起点</label>
+              <input id="summer-anchor" name="anchor" type="datetime-local" class="form-input" required>
+            </div>
+          </div>
+          <div data-gameplay-fields="regression_grant" hidden>
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label" for="regression-version">回归版本</label>
+                <select id="regression-version" name="version_id" class="form-select"></select>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="regression-find-time">找回次数</label>
+                <input id="regression-find-time" name="find_time" type="number" min="0" max="4294967295" value="1" class="form-input" required>
+              </div>
+            </div>
+          </div>
+          <div class="form-group" data-gameplay-fields="marble_projection" hidden>
+            <label class="form-label" for="marble-activity">轨道弹珠投影期次</label>
+            <select id="marble-activity" name="activity_id" class="form-select"></select>
+          </div>
+          <div class="form-group" data-gameplay-fields="blister_projection" hidden>
+            <label class="form-label" for="blister-activity">泡泡危机投影期次</label>
+            <select id="blister-activity" name="activity_id" class="form-select"></select>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn-primary">应用玩法调整</button>
+          </div>
+        </form>
       </div>
     </section>
 
@@ -282,6 +338,57 @@
           <span id="page" class="page-info"></span>
           <button id="next" class="btn-pagination" type="button">下一页</button>
         </div>
+      </div>
+    </section>
+
+    <section id="redeem-codes" class="panel" hidden>
+      <div class="panel-header">
+        <h2 class="panel-title">兑换码</h2>
+        <button id="new-code" type="button" class="btn-primary">新建</button>
+      </div>
+      <div class="panel-body">
+        <form id="code-form" class="standard-form">
+          <div class="form-group">
+            <label class="form-label" for="code-value">兑换码</label>
+            <input id="code-value" name="code" class="form-input" required maxlength="64" pattern="[A-Za-z0-9_-]+">
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label" for="code-kind">领取类型</label>
+              <select id="code-kind" name="kind" class="form-select"><option value="account">每账号一次</option><option value="single">全服合计一次</option></select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="code-enabled">状态</label>
+              <select id="code-enabled" name="enabled" class="form-select"><option value="true">启用</option><option value="false">停用</option></select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="code-limit">总次数, 0 为不限</label>
+              <input id="code-limit" name="limit" type="number" min="0" max="2147483647" value="0" class="form-input" required>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label" for="code-start">开始时间</label>
+              <input id="code-start" name="start" type="datetime-local" class="form-input" required>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="code-end">结束时间</label>
+              <input id="code-end" name="end" type="datetime-local" class="form-input" required>
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="code-rewards">邮件奖励, 每行填写物品 ID 和数量</label>
+            <textarea id="code-rewards" name="rewards" class="form-textarea" rows="5" required></textarea>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn-primary">保存兑换码</button></div>
+        </form>
+        <div class="table-container" tabindex="0" role="region" aria-label="兑换码列表">
+          <table class="data-table">
+            <thead><tr><th scope="col">兑换码</th><th scope="col">类型</th><th scope="col">状态</th><th scope="col">已用 / 总次数</th><th scope="col">有效期</th><th scope="col">操作</th></tr></thead>
+            <tbody id="code-rows"></tbody>
+          </table>
+        </div>
+        <details><summary>当前兑换码的领取记录</summary><pre id="code-claims" class="data-display"></pre></details>
       </div>
     </section>
 

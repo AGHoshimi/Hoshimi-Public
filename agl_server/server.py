@@ -35,7 +35,10 @@ from .legacy_warchess import LEGACY_CHESS_COMMANDS, legacy_chess_request
 from . import protocol_coverage
 from .push_data import SHOP_GOODS_NOREFRESH
 from .currency_data import build_currency_balances, fatigue_recover_time, materialize_currencies
-from .sign_progress import SIGN_COMMANDS, sign_request, sign_pushes, initialize_sign
+from .sign_progress import (
+    SIGN_COMMANDS, TAROT_SIGN_COMMANDS, sign_operation, sign_pushes, initialize_sign,
+)
+from .tarot_sign import initialize_tarot
 from .regression import initialize_regression, legacy_regression_pushes, modern_regression_pushes, regression_request
 from .big_month_card import BIG_MONTH_CARD_COMMANDS, big_month_card_data, big_month_card_request
 from .monthly_card import MONTHLY_CARD_COMMANDS, monthly_card_request
@@ -60,6 +63,7 @@ from .battle_data import start_battle, settle_battle, start_story
 from .achievement_story import login_story_line, read_achievement_story
 from .story_triggers import record_story_trigger, story_trigger_login
 from .survey import claim_survey, deliver_follow_gift, follow_gifts, reservation_data, survey_data, update_survey
+from .operation_config import operation_open_data, operation_sdk_config
 from .activity_data import build_available_activities
 from .hero_trial import claim_trial, trial_pushes
 from .flip_card import flip_card_pushes, flip_card_request
@@ -89,6 +93,7 @@ from .reforge import reforge_pushes, reforge_request, reforge_statistics
 from .solo_heart_demon import solo_heart_pushes, solo_heart_request
 from .skin_exchange import skin_exchange_pushes, skin_exchange_request
 from .summer_missions import summer_mission_pushes, summer_mission_request
+from .summer_water import summer_water_pushes
 from .survive_solo import survive_solo_pushes, survive_solo_request
 from .solo_challenge import save_solo_formation, solo_challenge_pushes, solo_challenge_request
 from .fishing import fishing_pushes, fishing_query, fishing_request
@@ -154,6 +159,8 @@ from .challenge_data import (boss_data, core_data, core_cycle_info, claim_core_r
                             seizure_data, claim_equip_seizure_rewards)
 from .mythic_advance import read_mythic_difficulties, select_mythic_difficulty
 from .battle_udp import BattleUDP
+from .cooperation_battle import (cooperation_result, handle_cooperation_battle,
+                                 tick_cooperation_battles, disconnect_cooperation_battle)
 from .reserve_data import save_reserve, save_battle_team
 from .profile_data import profile_request, PROFILE_COMMANDS
 from .profile_likes import like_profile, profile_snapshot
@@ -385,9 +392,7 @@ SERVER_LIST_RESPONSE = {
             "newServerFlag": 1,
             "maintain": False,
             "maintainReason": "",
-            "config": [
-                {"key": "STOP_HOT_FIX", "value": "1"}
-            ],
+            "config": operation_sdk_config(),
             "gameUserInfoList": []
         }
     ]
@@ -407,9 +412,7 @@ GATEWAY_RESPONSE = {
         "newServerFlag": 0,
         "maintain": False,
         "maintainReason": "",
-        "config": [
-            {"key": "STOP_HOT_FIX", "value": "1"}
-        ],
+        "config": operation_sdk_config(),
         "gameUserInfoList": []
     }
 }
@@ -743,10 +746,8 @@ def _card_packet(session, cmd: int, request: dict, index: int) -> bytes:
 
 
 def handle_native_battle(packet: bytes, context: dict) -> list[bytes]:
-    """处理单人战斗握手与战果上报, 首次战报写盘成功后才更新会话."""
+    """处理单人与协作原生战斗消息, 首次战报写盘成功后才更新会话."""
     flag, opcode, rpc_id, payload = unpack_packet_payload(packet)
-    if opcode == 123:  # 单人输入在客户端模拟；这里是原始帧数据，不是 protobuf。
-        return []
     if opcode != 100:
         print(f'[战斗原生消息] 操作码={opcode} 字节数={len(payload)}')
     response_flag = 2 if flag == 1 else 0
@@ -759,6 +760,11 @@ def handle_native_battle(packet: bytes, context: dict) -> list[bytes]:
         if len(payload) != 8:
             raise ValueError('战斗时间同步长度错误')
         return [reply(101, payload + struct.pack('<q', int(time.time()*1000)))]
+    cooperation = handle_cooperation_battle(opcode, payload, context, reply)
+    if cooperation is not None:
+        return cooperation
+    if opcode == 123:
+        return []
     values = native_fields(payload)
     id_field = 2 if opcode == 130 else 1
     battle_id = values.get(id_field, [context.get('battle_id', 0)])[0]
@@ -889,6 +895,7 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
             record_login(user, int(time.time()))
             initialize_regression(user)
             initialize_sign(user)
+            initialize_tarot(user)
             refresh_task_periods(user)
             refresh_shop_periods(user)
             update_task_progress(user, 1)
@@ -934,7 +941,10 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 (50001, encode_message(50001, chip_data(user)), 0, 0.0),
                 (16015, encode_message(16015, draw_init(user)), 0, 0.0),
                 *[(c, encode_message(c, v), 0, 0.0) for c, v in bonus_pushes(user)],
+                # 弹珠活动红点随 11001 同步检查, 先初始化 79001.
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in marble_pushes(user, activities)],
                 (11001, bridge.encode_sc_11001(activities), 0, 0.0),
+                *[(c, encode_message(c, v), 0, 0.0) for c, v in summer_water_pushes(user, activities)],
                 (34007, encode_message(34007, total_recharge_push(user)), 0, 0.0),
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in trial_pushes(user, activities)],
@@ -1031,8 +1041,6 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in block_challenge_pushes(user, activities)],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
-                  for cmd_id, data in marble_pushes(user, activities)],
-                *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in water_pipe_pushes(user, activities)],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
                   for cmd_id, data in auto_cook_pushes(user, activities)],
@@ -1127,6 +1135,7 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 (40005, encode_message(40005, survey_data(user, int(time.time()))), 0, 0.0),
                 (40023, encode_message(40023, reservation_data(user)), 0, 0.0),
                 (40033, encode_message(40033, {'media_list': list(follow_gifts())}), 0, 0.0),
+                (40021, encode_message(40021, operation_open_data()), 0, 0.0),
                 *build_gameplay_pushes(user),
                 *[(20003, bridge.encode_sc_20003(sid, goods), 0, 0.0) for sid, goods in supplies.items()],
                 *[(cmd_id, encode_message(cmd_id, data), 0, 0.0)
@@ -1291,18 +1300,21 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 if not session or not session.user_data:
                     raise ValueError('未登录')
                 user = deepcopy(session.user_data)
-                handler = sign_request if cmd in SIGN_COMMANDS else mail_request if cmd in MAIL_COMMANDS else chapter_map_request
-                values = handler(user, cmd, decode_message(cmd, pb_payload))
+                if cmd in SIGN_COMMANDS:
+                    values, pushes = sign_operation(user, cmd, decode_message(cmd, pb_payload))
+                else:
+                    handler = mail_request if cmd in MAIL_COMMANDS else chapter_map_request
+                    values = handler(user, cmd, decode_message(cmd, pb_payload))
+                    pushes = []
                 if cmd in CHAPTER_ONEWAY_COMMANDS:
                     # 客户端使用 Push 单向上报红点；56003 成功响应会弹出兑换码提示。
                     get_user_manager().save_user(user)
                     session.user_data = user
                     return None
                 resp_pb = encode_message(resp_cmd, values)
-                pushes = []
-                if cmd in SIGN_COMMANDS and cmd != 83216:
+                if cmd in SIGN_COMMANDS and cmd != 83216 and cmd not in TAROT_SIGN_COMMANDS:
                     # 11011 回调会自行更新签到；重发角色与签到初始化会打断领奖页面。
-                    pushes = inventory_pushes(user)
+                    pushes += inventory_pushes(user)
                     if cmd in (17028, 17030):
                         pushes += [(c, v) for c, v in sign_pushes(user) if c == 17027]
                 elif cmd in MAIL_COMMANDS:
@@ -2741,6 +2753,10 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
                 resp_pb = encode_message(resp_cmd, values)
             except (ValueError, KeyError, OSError):
                 resp_pb = encode_message(resp_cmd, dict(result=1, timestamp=int(time.time())) if cmd == 78010 else dict(result=1))
+        elif cmd == 54110:
+            resp_cmd = 54111
+            request = decode_message(cmd, pb_payload)
+            resp_pb = encode_message(resp_cmd, cooperation_result(session, request['battle_id']))
         elif cmd in COOPERATION_COMMANDS:
             resp_cmd = cmd + 1
             try:
@@ -2886,6 +2902,20 @@ def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=
             print(f"[服务端] 已生成 sc_27007 ({len(history)} 条聊天消息)")
         elif cmd == 27014:  # cs_27014 (Send world chat msg) -> sc_27015 + broadcast
             user_mgr = get_user_manager()
+            private_request = bridge.decode_cs_27014(pb_payload)
+            if private_request.get('content', '').startswith('/redeem '):
+                from .redeem_codes import redeem_code
+                if not session or not session.user_data:
+                    result = 1
+                else:
+                    try:
+                        result = redeem_code(user_mgr, session.user_id, private_request['content'][8:])
+                    except OSError:
+                        result = 6
+                    if result == 0:
+                        session.user_data = user_mgr.get_user_by_uid(session.user_id)
+                        sync_online_account(session.user_id)
+                return pack_ystcp(27015, bridge.encode_sc_27015(result=result), index=c_idx, server_index=c_idx)
             uid = session.user_id if session else 10001
             user = user_mgr.get_user_by_uid(uid) or {"nick": "Player", "icon": 1084, "icon_frame": 2001}
             c_info = bridge.decode_cs_27014(pb_payload)
@@ -3431,7 +3461,8 @@ async def main():
         sys.exit(1)
 
     udp_transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-        lambda: BattleUDP(handle_native_battle), local_addr=(HOST, TCP_GATEWAY_PORT))
+        lambda: BattleUDP(handle_native_battle, tick_cooperation_battles, disconnect_cooperation_battle),
+        local_addr=(HOST, TCP_GATEWAY_PORT))
     print(f"[服务端] 战斗 UDP 正在监听 {HOST}:{TCP_GATEWAY_PORT}")
     print("[服务端] 全部服务已就绪，等待连接……")
 

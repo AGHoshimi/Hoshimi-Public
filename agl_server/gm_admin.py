@@ -1,6 +1,7 @@
 """仅本机访问的 GM 网页接口，复用游戏的发放与存档逻辑。"""
 
 import csv
+from copy import deepcopy
 from io import StringIO
 import ipaddress
 import json
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit, parse_qs
 import config
 from .account_unlocks import unlock_developer, illustrated_data
 from .communications import send_mail, announcement_store, save_announcement
+from .redeem_codes import code_rows, save_code
 from .currency_data import materialize_currencies, build_currency_balances
 from .gm_activity_reset import activity_options, activity_pushes, reset_activity
 from .item_catalog import item_catalog
@@ -153,6 +155,61 @@ def resident_progress(user: dict) -> dict:
     return data
 
 
+def gameplay_options(manager, uid: int) -> dict:
+    """返回固定玩法管理动作的可选值和账号当前值."""
+    from .marble import _catalog, _projection
+    from .regression import regression_catalog
+    from .resident_sidegames import BLISTER_PARENTS
+    from .summer_water import summer_water_catalog, summer_water_period, summer_water_settings
+
+    user = manager.get_user_by_uid(uid)
+    if not user:
+        raise ValueError('账号不存在')
+    marble_activity = _projection(user)['activity_id']
+    blister_archive = user.get('resident', {}).get('sidegames', {}).get('blister', {})
+    blister_projection = blister_archive.get('projection', {}) if isinstance(blister_archive, dict) else {}
+    return {
+        'summer_water': {
+            'settings': summer_water_settings(manager),
+            'current': summer_water_period(),
+            'periods': [
+                {'id': row['id'], 'activity_id': row['activity_id'], 'stages': row['stages']}
+                for row in summer_water_catalog()
+            ],
+        },
+        'regression_versions': regression_catalog()['versions'],
+        'marble': {
+            'options': [{'activity_id': activity} for activity in sorted(_catalog())],
+            'current_activity_id': marble_activity or None,
+        },
+        'blister': {
+            'options': [{'activity_id': activity} for activity in BLISTER_PARENTS],
+            'current_activity_id': blister_projection.get('activity_id') or None,
+        },
+    }
+
+
+def _audit_change(uid: int, before, after, source: str, operator: str) -> dict:
+    """形成带目标账号, 原值, 新值和来源的审计详情."""
+    return {
+        'target_uid': uid,
+        'original': before,
+        'updated': after,
+        'source': source,
+        'operator': operator,
+    }
+
+
+def _local_host(host: str) -> bool:
+    """仅接受本机 Host 和可选合法端口, 不把 URL 用户信息或路径当作 Host."""
+    import re
+
+    if not isinstance(host, str):
+        return False
+    match = re.fullmatch(r'(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?', host, re.IGNORECASE | re.ASCII)
+    return bool(match and (match[1] is None or 1 <= int(match[1]) <= 65535))
+
+
 def gm_response(request_line, body, headers, peer, sync_account, sync_notice, online):
     """验证本机来源和写请求，分发管理与诊断接口；返回正文、类型与状态码。"""
     def response(value, status=200):
@@ -163,8 +220,7 @@ def gm_response(request_line, body, headers, peer, sync_account, sync_notice, on
     url = urlsplit(target)
     try:
         address = ipaddress.ip_address(peer[0])
-        host = urlsplit('http://' + headers.get('host', '')).hostname
-        if not address.is_loopback or host not in ('localhost', '127.0.0.1', '::1'):
+        if not address.is_loopback or not _local_host(headers.get('host', '')):
             return response({'error': 'GM 后台仅允许本机访问'}, 403)
         origin = headers.get('origin')
         if origin and origin != 'http://' + headers.get('host', '') and origin != 'https://' + headers.get('host', ''):
@@ -193,6 +249,7 @@ def gm_response(request_line, body, headers, peer, sync_account, sync_notice, on
                 users = [manager.get_user_by_uid(int(p.stem)) for p in user_storage.USERS_DIR.glob('*.json') if p.stem.isdigit()]
                 return response({'users': [account_view(u, online) for u in users if u],
                     'announcements': announcement_store(manager)['items'],
+                    'redeem_codes': code_rows(manager),
                     'audit': manager._load_json(user_storage.DATA_DIR / 'gm' / 'audit.json', [])[-100:],
                     'item_count': len(item_catalog())})
             if path == '/gm/api/backups':
@@ -218,6 +275,9 @@ def gm_response(request_line, body, headers, peer, sync_account, sync_notice, on
             if path == '/gm/api/activity-periods':
                 from .activity_periods import period_options
                 return response({'periods': period_options(manager)})
+            if path == '/gm/api/gameplay-options':
+                target = int(query.get('uid', ['10001'])[0])
+                return response(gameplay_options(manager, target))
             return response({'error': '接口不存在'}, 404)
         if method != 'POST' or path != '/gm/api/action':
             return response({'error': '请求方法或接口无效'}, 405)
@@ -266,6 +326,10 @@ def gm_response(request_line, body, headers, peer, sync_account, sync_notice, on
                 manager.save_user(user)
             sync_account(uid)
             message = details = '已补齐角色、皮肤、钥从与装饰；保留现有场景'
+        elif action == 'redeem_code':
+            save_code(manager, values)
+            message = '兑换码已保存'
+            details = values['code'].strip().upper()
         elif action == 'mail':
             recipients = send_mail(manager, uid, values)
             for recipient in recipients:
@@ -296,6 +360,80 @@ def gm_response(request_line, body, headers, peer, sync_account, sync_notice, on
             sync_account(uid, pushes)
             message = f'{name}已切换' if activity == 'dream' else f'{name}已重置'
             details = name
+        elif action == 'summer_water':
+            from .summer_water import (save_summer_water_settings, summer_water_period,
+                                       summer_water_settings)
+
+            before = summer_water_settings(manager)
+            supplied = {key: values[key] for key in ('schedule_id', 'anchor', 'map_id') if key in values}
+            save_summer_water_settings(manager, supplied)
+            after = summer_water_settings(manager)
+            current = summer_water_period(after)
+            for target in online:
+                sync_account(target)
+            message = (
+                f'已调整盛夏水枪: 期次 {current["schedule_id"]}, '
+                f'当前地图 {current["map_id"]}'
+            )
+            details = _audit_change(uid, before, after, 'gm_web', 'GM 网页')
+        elif action == 'regression_grant':
+            from .regression import grant_regression_qualification
+
+            with manager._lock:
+                user = manager.get_user_by_uid(uid)
+                if not user:
+                    raise ValueError('账号不存在')
+                before = deepcopy(user.get('regression'))
+                record = grant_regression_qualification(
+                    user,
+                    values.get('version_id'),
+                    values.get('find_time'),
+                    'GM 网页',
+                    'gm_web',
+                )
+                manager.save_user(user)
+            sync_account(uid)
+            message = (
+                f'已向账号 {uid} 发放回归版本 {record["version_id"]}, '
+                f'找回次数 {record["find_time"]}'
+            )
+            details = _audit_change(
+                uid,
+                before,
+                {key: record[key] for key in ('version_id', 'find_time')},
+                'gm_web',
+                'GM 网页',
+            )
+        elif action in ('marble_projection', 'blister_projection'):
+            with manager._lock:
+                user = manager.get_user_by_uid(uid)
+                if not user:
+                    raise ValueError('账号不存在')
+                if action == 'marble_projection':
+                    from .marble import _projection, switch_marble_projection
+
+                    before = _projection(user)['activity_id'] or None
+                    changed = switch_marble_projection(
+                        user, values.get('activity_id'), 'GM 网页', 'gm_web')
+                    manager.save_user(user)
+                    label = '轨道弹珠'
+                else:
+                    from .resident_sidegames import switch_blister_projection
+
+                    archive = user.get('resident', {}).get('sidegames', {}).get('blister', {})
+                    projection = archive.get('projection', {}) if isinstance(archive, dict) else {}
+                    before = projection.get('activity_id') or None
+                    changed = switch_blister_projection(
+                        user, values.get('activity_id'), 'GM 网页', 'gm_web')
+                    manager.save_user(user)
+                    label = '泡泡危机'
+            sync_account(uid)
+            after = changed['to_activity_id']
+            message = (
+                f'{label}当前投影保持为 {after}' if not changed['changed']
+                else f'{label}当前投影由 {before} 切换为 {after}'
+            )
+            details = _audit_change(uid, before, after, 'gm_web', 'GM 网页')
         else:
             raise ValueError('不支持的管理操作')
         audit(manager, action, uid, details)

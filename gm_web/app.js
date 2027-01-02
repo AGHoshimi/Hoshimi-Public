@@ -4,6 +4,7 @@ let state = { users: [], announcements: [], audit: [] };
 let itemPage = 0;
 let itemQuery = '';
 let dreamOptions = null;
+let gameplayOptions = null;
 
 /** 在状态栏显示操作结果。 */
 function status(message, result = '') {
@@ -61,16 +62,19 @@ async function refresh() {
   if (state.users.some(user => String(user.uid) === selected)) byId('account').value = selected;
   renderAccount();
   renderNotices();
+  renderCodes();
   await loadDreamOptions();
   await loadPeriods();
+  await loadGameplayOptions();
   // 三个附加面板各自独立取数，只加载当前可见的一个，避免每次刷新打四个请求。
   if (!byId('progress').hidden) await renderProgress();
   if (!byId('backups').hidden) await renderBackups();
   if (!byId('protocols').hidden) await renderProtocols();
   byId('audit-rows').replaceChildren(...[...state.audit].reverse().map(record => {
     const row = document.createElement('tr');
-    const labels = { command: 'GM 指令', mail: '发送邮件', announcement: '保存公告', delete_announcement: '删除公告', unlock: '补齐解锁', backup: '备份存档', restore: '恢复存档', reset_activity: '重置周期活动', activity_periods: '设置全服周期' };
-    [new Date(record.time * 1000).toLocaleString('zh-CN'), labels[record.action] || record.action, record.uid, record.details].forEach(v => cell(row, v));
+    const labels = { command: 'GM 指令', mail: '发送邮件', announcement: '保存公告', delete_announcement: '删除公告', unlock: '补齐解锁', backup: '备份存档', restore: '恢复存档', reset_activity: '重置周期活动', activity_periods: '设置全服周期', summer_water: '调整盛夏水枪', regression_grant: '发放回归资格', marble_projection: '切换轨道弹珠投影', blister_projection: '切换泡泡危机投影' };
+    const details = typeof record.details === 'object' ? JSON.stringify(record.details) : record.details;
+    [new Date(record.time * 1000).toLocaleString('zh-CN'), labels[record.action] || record.action, record.uid, details].forEach(v => cell(row, v));
     return row;
   }));
 }
@@ -82,6 +86,63 @@ async function loadPeriods() {
   Object.entries(periods).forEach(([key, value]) => { form.elements.namedItem(key).value = value.hours; });
   byId('period-next').textContent = Object.values(periods).map(value =>
     `${value.name}：${new Date(value.next_refresh * 1000).toLocaleString('zh-CN')}`).join('；');
+}
+
+/** 读取固定玩法管理选项, 并把当前账号的值作为默认选择. */
+async function loadGameplayOptions() {
+  const user = currentUser();
+  if (!user) return;
+  gameplayOptions = await api(`gameplay-options?uid=${user.uid}`);
+  const summer = gameplayOptions.summer_water;
+  const schedule = byId('summer-schedule');
+  schedule.replaceChildren(...[
+    { id: 0, label: '自动按六期顺序轮换' },
+    ...summer.periods.map(row => ({ id: row.id, label: `第 ${row.id} 期 · 活动 ${row.activity_id}` }))
+  ].map(row => {
+    const option = document.createElement('option');
+    option.value = row.id;
+    option.textContent = row.label;
+    return option;
+  }));
+  schedule.value = String(summer.settings.schedule_id);
+  if (!byId('summer-anchor').value) byId('summer-anchor').value = localTime(summer.settings.anchor);
+  renderSummerMaps();
+  byId('summer-map').value = String(summer.settings.map_id);
+  const versions = byId('regression-version');
+  versions.replaceChildren(...gameplayOptions.regression_versions.map(row => {
+    const option = document.createElement('option');
+    option.value = row.id;
+    option.textContent = `版本 ${row.id} · 活动 ${row.activity}`;
+    return option;
+  }));
+  const projectionOptions = (target, rows) => {
+    target.replaceChildren(...rows.options.map(row => {
+      const option = document.createElement('option');
+      option.value = row.activity_id;
+      option.textContent = `${row.activity_id}${row.activity_id === rows.current_activity_id ? '（当前）' : ''}`;
+      return option;
+    }));
+    if (rows.current_activity_id) target.value = String(rows.current_activity_id);
+  };
+  projectionOptions(byId('marble-activity'), gameplayOptions.marble);
+  projectionOptions(byId('blister-activity'), gameplayOptions.blister);
+}
+
+/** 按所选期次重建盛夏水枪地图列表. */
+function renderSummerMaps() {
+  if (!gameplayOptions) return;
+  const scheduleId = Number(byId('summer-schedule').value);
+  const rows = scheduleId === 0
+    ? [...new Set(gameplayOptions.summer_water.periods.flatMap(row => row.stages))].sort((a, b) => a - b)
+    : gameplayOptions.summer_water.periods.find(row => row.id === scheduleId)?.stages ?? [];
+  const previous = Number(byId('summer-map').value);
+  byId('summer-map').replaceChildren(...[0, ...rows].map(stage => {
+    const option = document.createElement('option');
+    option.value = stage;
+    option.textContent = stage ? `地图 ${stage}` : '当前期次首张地图';
+    return option;
+  }));
+  byId('summer-map').value = String(rows.includes(previous) ? previous : 0);
 }
 
 /** 读取当前账号梦境周期，并填充周期与 BOSS 选项。 */
@@ -286,11 +347,18 @@ document.querySelectorAll('[data-tab]').forEach(button => button.addEventListene
 byId('account').addEventListener('change', event => run(async () => {
   renderAccount();
   await loadDreamOptions();
+  await loadGameplayOptions();
   // 进度与备份都按账号维度取数，切换账号必须重新读取。
   if (!byId('progress').hidden) await renderProgress();
   if (!byId('backups').hidden) await renderBackups();
 }, event.currentTarget));
 byId('data-field').addEventListener('change', renderAccount);
+byId('gameplay-operation').addEventListener('change', () => {
+  document.querySelectorAll('[data-gameplay-fields]').forEach(group => {
+    group.hidden = group.dataset.gameplayFields !== byId('gameplay-operation').value;
+  });
+});
+byId('summer-schedule').addEventListener('change', renderSummerMaps);
 byId('refresh').addEventListener('click', event => run(async () => { await refresh(); status('数据已刷新', 'success'); }, event.currentTarget));
 byId('unlock').addEventListener('click', event => run(() => action({ action: 'unlock' }), event.currentTarget));
 byId('dream-area').addEventListener('change', renderDreamBosses);
@@ -327,9 +395,100 @@ submit('period-form', async form => {
   }
 });
 submit('command-form', form => action({ action: 'command', command: form.get('command') }));
+submit('gameplay-form', form => {
+  const operation = form.get('operation');
+  const values = { action: operation };
+  let label = '';
+  if (operation === 'summer_water') {
+    const anchor = new Date(form.get('anchor'));
+    if (!Number.isFinite(anchor.getTime())) throw new Error('请填写有效的阶段起点');
+    values.schedule_id = Number(form.get('schedule_id'));
+    values.anchor = Math.floor(anchor.getTime() / 1000);
+    values.map_id = Number(form.get('map_id'));
+    label = '调整全服盛夏水枪排期';
+  } else if (operation === 'regression_grant') {
+    values.version_id = Number(form.get('version_id'));
+    values.find_time = Number(form.get('find_time'));
+    label = `向账号 ${currentUser().uid} 发放版本 ${values.version_id} 的回归资格`;
+  } else {
+    values.activity_id = Number(byId(
+      operation === 'marble_projection' ? 'marble-activity' : 'blister-activity'
+    ).value);
+    label = operation === 'marble_projection'
+      ? `把账号 ${currentUser().uid} 的轨道弹珠投影切换为 ${values.activity_id}`
+      : `把账号 ${currentUser().uid} 的泡泡危机投影切换为 ${values.activity_id}`;
+  }
+  if (!confirm(`确认${label}？该操作会写入审计记录.`)) return Promise.resolve();
+  return action(values);
+});
 submit('search-form', async () => { itemPage = 0; itemQuery = byId('item-search').value.trim(); await loadItems(); });
 byId('prev').addEventListener('click', () => run(async () => { itemPage--; await loadItems(); }));
 byId('next').addEventListener('click', () => run(async () => { itemPage++; await loadItems(); }));
+/** 填充兑换码配置, 已有兑换码通过编辑入口更新. */
+function editCode(row) {
+  const now = Math.floor(Date.now() / 1000);
+  byId('code-value').value = row?.code ?? '';
+  byId('code-value').readOnly = Boolean(row);
+  byId('code-kind').value = row?.kind ?? 'account';
+  byId('code-enabled').value = String(row?.enabled ?? true);
+  byId('code-limit').value = row?.limit ?? 0;
+  byId('code-start').value = localTime(row?.start ?? now);
+  byId('code-end').value = localTime(row?.end ?? now + 30 * 86400);
+  byId('code-rewards').value = (row?.rewards ?? []).map(reward => `${reward.id} ${reward.num}`).join('\n');
+  renderCodeLimit();
+  renderCodeClaims(row);
+}
+
+/** 全服单次领取固定总次数为一. */
+function renderCodeLimit() {
+  const single = byId('code-kind').value === 'single';
+  byId('code-limit').disabled = single;
+  if (single) byId('code-limit').value = 1;
+}
+
+/** 领取记录显示账号和兑换时间. */
+function renderCodeClaims(row) {
+  byId('code-claims').textContent = Object.entries(row?.claims ?? {}).map(([uid, timestamp]) =>
+    `${uid}  ${new Date(timestamp * 1000).toLocaleString('zh-CN')}`).join('\n') || '暂无领取记录';
+}
+
+/** 兑换码文本使用 DOM 文本节点展示. */
+function renderCodes() {
+  const rows = state.redeem_codes ?? [];
+  byId('code-rows').replaceChildren(...rows.map(code => {
+    const row = document.createElement('tr');
+    [code.code, code.kind === 'single' ? '全服一次' : '每账号一次', code.enabled ? '启用' : '停用',
+      `${Object.keys(code.claims).length} / ${code.limit || '不限'}`,
+      `${new Date(code.start * 1000).toLocaleString('zh-CN')} - ${new Date(code.end * 1000).toLocaleString('zh-CN')}`
+    ].forEach(value => cell(row, value));
+    const actions = document.createElement('td');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn-secondary';
+    button.textContent = '编辑';
+    button.addEventListener('click', () => editCode(code));
+    actions.append(button);
+    row.append(actions);
+    return row;
+  }));
+  renderCodeClaims(rows.find(row => row.code === byId('code-value').value));
+}
+
+submit('code-form', form => {
+  const rewards = form.get('rewards').trim().split(/\r?\n/).filter(Boolean).map(line => {
+    const values = line.trim().split(/\s+/);
+    if (values.length !== 2 || values.some(value => !/^\d+$/.test(value))) throw new Error('奖励每行填写物品 ID 和数量');
+    return { id: Number(values[0]), num: Number(values[1]) };
+  });
+  return action({ action: 'redeem_code', code: form.get('code'), kind: form.get('kind'),
+    enabled: form.get('enabled') === 'true', limit: form.get('kind') === 'single' ? 1 : Number(form.get('limit')),
+    start: Math.floor(new Date(form.get('start')).getTime() / 1000),
+    end: Math.floor(new Date(form.get('end')).getTime() / 1000), rewards });
+});
+byId('new-code').addEventListener('click', () => editCode());
+byId('code-kind').addEventListener('change', renderCodeLimit);
+editCode();
+
 submit('mail-form', form => {
   const rewards = form.get('rewards').trim().split(/\r?\n/).filter(Boolean).map(line => {
     const values = line.trim().split(/\s+/);
