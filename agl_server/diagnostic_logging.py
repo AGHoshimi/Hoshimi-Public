@@ -1,6 +1,7 @@
 """把 Python 控制台输出同时保存为有时间戳、可轮转的诊断日志。"""
 
 from datetime import datetime
+import atexit
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -9,6 +10,34 @@ import threading
 
 _log_path = None
 _run_name = datetime.now().strftime('%Y-%m-%dT%H-%M-%S-%f')
+
+
+def _configure_console():
+    """关闭 Windows 快速编辑以免鼠标选择暂停服务, 正常退出时恢复输入模式."""
+    if sys.platform != 'win32':
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel.GetStdHandle.restype = wintypes.HANDLE
+    kernel.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetConsoleMode.restype = wintypes.BOOL
+    kernel.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.SetConsoleMode.restype = wintypes.BOOL
+    handle = kernel.GetStdHandle(-10 & 0xffffffff)
+    mode = wintypes.DWORD()
+    if not kernel.GetConsoleMode(handle, ctypes.byref(mode)) or not mode.value & 0x0040:
+        return
+    if not kernel.SetConsoleMode(handle, (mode.value | 0x0080) & ~0x0040):
+        return
+
+    def restore_console():
+        """将当前控制台交还启动服务前的输入模式."""
+        kernel.SetConsoleMode(handle, mode.value)
+
+    atexit.register(restore_console)
 
 
 def client_log_directory(base):
@@ -39,14 +68,13 @@ class _LogStream:
         self.lock = threading.RLock()
 
     def write(self, text):
-        """输出原文，完整行追加本机时间戳后落盘。"""
+        """完整行先落盘再输出原文, 控制台暂停时仍保留当前日志."""
         with self.lock:
-            count = self.console.write(text)
             self.pending += text
             while '\n' in self.pending:
                 line, self.pending = self.pending.split('\n', 1)
                 self.handler.handle(logging.LogRecord('hoshimi', logging.INFO, '', 0, line.rstrip('\r'), (), None))
-            return count
+            return self.console.write(text)
 
     def flush(self):
         """刷新控制台和文件；完整行在 write 时已写入。"""
@@ -59,8 +87,9 @@ class _LogStream:
 
 
 def install_log_capture(base):
-    """创建独立启动日志，单文件 10 MiB、保留三份轮转文件。"""
+    """关闭快速编辑并创建独立日志, 单文件 10 MiB, 保留三份轮转文件."""
     global _log_path
+    _configure_console()
     directory = Path(base) / 'logs'
     try:
         directory.mkdir(parents=True, exist_ok=True)
