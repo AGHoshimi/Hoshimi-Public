@@ -29,8 +29,7 @@ def _open_days(activities: list[dict]) -> set[int]:
               if row.get('state') == 1 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)}
     world = opened.get(313641, {})
     main = opened.get(_ACTIVITY, {})
-    if (world.get('template') != 364 or _ACTIVITY not in world.get('sub_activity_id_list', ())
-            or main.get('template') != 358):
+    if world.get('template') != 364 or main.get('template') != 358:
         return set()
     return {child for child in main['sub_activity_id_list'] if opened.get(child, {}).get('template') == 359}
 
@@ -76,10 +75,11 @@ def red_envelope_pushes(user: dict, activities: list[dict]) -> list:
         return []
 
 
-def red_envelope_request(user: dict, command: int, request: dict) -> tuple[dict, list, list]:
+def red_envelope_request(user: dict, command: int, request: dict, rng=None) -> tuple[dict, list, list]:
     """完成天禄小铺末任务后翻牌，先推送六个位置，再应答和更新玩家余额。"""
     day, location = request['id'], request['location']
-    if request['activity_id'] != _ACTIVITY or not 1 <= location <= 6:
+    if (request['activity_id'] != _ACTIVITY or type(day) is not int or type(location) is not int
+            or not 1 <= location <= 6):
         raise ValueError('红包活动或位置无效')
     quest = user.get('resident_world', {}).get('quests', {}).get('10105', {})
     if not any(task['id'] == 10105003 and task['status'] == 1 for task in quest.get('task_list', [])):
@@ -90,9 +90,10 @@ def red_envelope_request(user: dict, command: int, request: dict) -> tuple[dict,
         raise ValueError('红包尚未开放或已领取')
     _, ranges = _catalog()[day]
     heroes = [hero for hero in ranges if hero != 1]
-    random.shuffle(heroes)
+    rng = random if rng is None else rng
+    rng.shuffle(heroes)
     heroes.insert(location - 1, 1)
-    positions = [{'hero_id': hero, 'num': random.randint(*ranges[hero])} for hero in heroes]
+    positions = [{'hero_id': hero, 'num': rng.randint(*ranges[hero])} for hero in heroes]
     saved[str(day)] = positions
     grant_rewards(user, [{'id': 1, 'num': positions[location - 1]['num']}])
     return {'result': 0}, [(79401, _page(saved, opened))], inventory_pushes(user)

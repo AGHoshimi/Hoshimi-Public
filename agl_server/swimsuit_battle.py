@@ -36,6 +36,17 @@ def _ticket_state(user: dict, limit: int) -> dict:
             'ticket_num': 0 if current > saved.get('day', current) else saved.get('ticket_num', 0)}
 
 
+def reserve_swimsuit_tickets(user: dict, limit: int, requested: int) -> int:
+    """从共享每日额度预留票券, 返回实际可发放数量并更新账本."""
+    if type(requested) is not int or requested < 0:
+        raise ValueError('泳装投票券数量无效')
+    state = _ticket_state(user, limit)
+    amount = min(requested, limit - state['ticket_num'])
+    state['ticket_num'] += amount
+    user['swimsuit_battle'] = state
+    return amount
+
+
 def prepare_swimsuit_battle(user: dict, common: dict) -> dict:
     """仅允许开放角色子活动中锁定的首位试用角色, 不依赖账号角色拥有."""
     row = next((r for r in swimsuit_battle_catalog()['entries'] if r['child'] == common.get('activity_id')
@@ -70,16 +81,13 @@ def validate_swimsuit_battle(user: dict, battle: dict) -> dict:
 def limit_swimsuit_rewards(user: dict, battle: dict, rewards: list[dict]) -> list[dict]:
     """先按每日剩余额度裁剪实际票券掉落, 再与奖励一起持久化."""
     row = validate_swimsuit_battle(user, battle)
-    state = _ticket_state(user, row['limit'])
     result = []
     for reward in rewards:
         amount = reward['num']
         if reward['id'] == row['ticket']:
-            amount = min(amount, row['limit'] - state['ticket_num'])
-            state['ticket_num'] += amount
+            amount = reserve_swimsuit_tickets(user, row['limit'], amount)
         if amount > 0:
             result.append({**reward, 'num': amount})
-    user['swimsuit_battle'] = state
     return result
 
 
