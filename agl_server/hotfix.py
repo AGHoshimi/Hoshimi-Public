@@ -5,8 +5,9 @@ import asyncio
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from config import CLIENT_VERSION_NAME, HOTFIX_BASE_URL, STREAMING_ASSETS_DIR, RESOURCE_DOWNLOAD_URL, RESOURCE_DOWNLOAD_MODE
+from config import CLIENT_PLATFORM, CLIENT_VERSION_NAME, HOTFIX_BASE_URL, STREAMING_ASSETS_DIR, RESOURCE_DOWNLOAD_URL, RESOURCE_DOWNLOAD_MODE
 from .client_menu_patch import menu_hotfix
+from .hotfix_channel import MANIFEST_NAME, published_manifest, published_bundle, require_hotfix
 
 VOICE_HASH_PATTERN = re.compile(r'^voice_hash_([A-Za-z]{2,8})_(\d+)\.bytes$')
 RESOURCE_HASH_PATTERN = re.compile(r'^[0-9a-f]{32}\.ys$')
@@ -229,9 +230,13 @@ async def stream_remote_resource(filename: str, writer, range_header: str = '') 
 
 
 def build_update_response() -> dict:
-    """根据本机资源清单生成安装版本与资源版本，避免下发过期的固定版本。"""
-    manifest_bytes = (STREAMING_ASSETS_DIR / "AssetHash_Info.bytes").read_bytes()
-    manifest_bytes, _, _ = menu_hotfix(manifest_bytes, STREAMING_ASSETS_DIR)
+    """根据实际平台和本机清单生成安装与资源版本响应."""
+    try:
+        manifest_bytes = (STREAMING_ASSETS_DIR / "AssetHash_Info.bytes").read_bytes()
+        manifest_bytes, _, _ = menu_hotfix(manifest_bytes, STREAMING_ASSETS_DIR)
+    except (OSError, ValueError, KeyError, TypeError):
+        return {'code': 1, 'errorCode': '1', 'message': '必需脚本补丁不可用, 请在本机 GM 检查热更新状态',
+                'errorMsg': '热更新暂不可用', 'data': []}
     manifest = json.loads(manifest_bytes)
     app_version = str(manifest["appVersion"])
     build_code = str(manifest["buildCode"])
@@ -240,7 +245,7 @@ def build_update_response() -> dict:
     assethash = f"assethash_{app_version}_{build_code}_{digest}.bytes" if direct else f"assethash_{app_version}_{build_code}.bytes"
     versions = []
     for update_type, version, version_name in (
-        ("install", app_version, CLIENT_VERSION_NAME),
+        ("install", app_version, manifest["versionName"] if CLIENT_PLATFORM == 'android' else CLIENT_VERSION_NAME),
         ("noInstall", build_code, manifest["versionName"]),
     ):
         versions.append({
@@ -250,12 +255,12 @@ def build_update_response() -> dict:
             "type": update_type,
             "version": version,
             "versionName": version_name,
-            "matchedAppVersion": app_version,
+            "matchedAppVersion": '' if CLIENT_PLATFORM == 'android' and update_type == 'install' else app_version,
             "forceUpdate": False,
             "fileSize": len(manifest_bytes),
             "disDate": 1700000000000,
             "downloadUrl": HOTFIX_BASE_URL,
-            "platformType": "pc",
+            "platformType": CLIENT_PLATFORM,
             "extraData": "",
             "assethash": assethash,
         })
@@ -274,15 +279,16 @@ def _manifest_voice_package() -> bytes:
 
 
 def read_hotfix_file(filename: str) -> bytes:
-    """读取热更新文件，将版本化的资源清单请求映射到客户端现有清单。"""
+    """按精确清单或资源身份读取, 未知散列返回缺失."""
     if '/' in filename or '\\' in filename or filename in ('.', '..'):
         raise ValueError('资源文件名无效')
     if filename.startswith('assethash_') and filename.endswith('.bytes'):
-        manifest, _, _ = menu_hotfix((STREAMING_ASSETS_DIR / 'AssetHash_Info.bytes').read_bytes(), STREAMING_ASSETS_DIR)
-        return manifest
+        match = MANIFEST_NAME.fullmatch(filename)
+        raw = b'' if match and match[3] else (STREAMING_ASSETS_DIR / 'AssetHash_Info.bytes').read_bytes()
+        return published_manifest(filename, raw)
     if RESOURCE_HASH_PATTERN.match(filename):
-        _, digest, bundle = menu_hotfix((STREAMING_ASSETS_DIR / 'AssetHash_Info.bytes').read_bytes(), STREAMING_ASSETS_DIR)
-        if filename == digest + '.ys':
+        bundle = published_bundle(filename)
+        if bundle is not None:
             return bundle
     if VOICE_LIST_PATTERN.match(filename):
         return _manifest_voice_package()
@@ -291,11 +297,47 @@ def read_hotfix_file(filename: str) -> bytes:
         return voice_hash_file(matched.group(1), int(matched.group(2)))
     target = STREAMING_ASSETS_DIR / filename
     if target.is_file():
-        return target.read_bytes()
-    if RESOURCE_HASH_PATTERN.match(filename):
+        raw = target.read_bytes()
+    elif RESOURCE_HASH_PATTERN.match(filename):
         local = local_resource_path(filename)
-        if local is not None:
-            return local.read_bytes()
-    if filename.startswith("assethash_") and filename.endswith(".bytes"):
-        return (STREAMING_ASSETS_DIR / "AssetHash_Info.bytes").read_bytes()
-    raise FileNotFoundError('热更新资源不存在')
+        if local is None:
+            raise FileNotFoundError('热更新资源不存在')
+        raw = local.read_bytes()
+    else:
+        raise FileNotFoundError('热更新资源不存在')
+    if RESOURCE_HASH_PATTERN.match(filename) and hashlib.md5(raw).hexdigest() != filename[:-3]:
+        raise ValueError('热更新资源与请求散列不一致')
+    return raw
+
+
+def hotfix_http_response(method, filename, range_header='', if_range=''):
+    """本地热更 GET、HEAD 与单段续传共用精确正文, 失败时阻断旧缓存下载."""
+    status, text, extra, body, length = 200, 'OK', {}, b'', 0
+    try:
+        require_hotfix()
+        if method not in ('GET', 'HEAD'):
+            status, text = 405, 'Method Not Allowed'
+            extra['Allow'] = 'GET, HEAD'
+        else:
+            body = read_hotfix_file(filename)
+            length = len(body)
+            etag = '"' + hashlib.md5(body).hexdigest() + '"'
+            extra.update({'Accept-Ranges': 'bytes', 'ETag': etag})
+            if method == 'GET' and range_header and (not if_range or if_range == etag):
+                match = re.fullmatch(r'bytes=([0-9]+)-([0-9]*)', range_header)
+                start, end = (int(match[1]), int(match[2]) if match[2] else length - 1) if match else (-1, -1)
+                if start < 0 or start >= length or end < start or end >= length:
+                    status, text, body = 416, 'Range Not Satisfiable', b''
+                    extra['Content-Range'] = f'bytes */{length}'
+                else:
+                    status, text, body = 206, 'Partial Content', body[start:end + 1]
+                    extra['Content-Range'] = f'bytes {start}-{end}/{length}'
+                length = len(body)
+    except FileNotFoundError:
+        status, text, body, length = 404, 'Not Found', b'', 0
+    except (OSError, ValueError, KeyError, TypeError):
+        status, text, body, length = 503, 'Service Unavailable', b'', 0
+    headers = {'Content-Type': 'application/octet-stream', 'Content-Length': str(length),
+               'Connection': 'keep-alive', 'Access-Control-Allow-Origin': '*', **extra}
+    head = f'HTTP/1.1 {status} {text}\r\n' + ''.join(f'{key}: {value}\r\n' for key, value in headers.items()) + '\r\n'
+    return head.encode('ascii') + (b'' if method == 'HEAD' else body)

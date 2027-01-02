@@ -803,6 +803,8 @@ def handle_native_battle(packet: bytes, context: dict) -> list[bytes]:
 
 def handle_tcp_message(opcode: int, flag: int, rpc_id: int, body: bytes, writer=None, session: Optional[ClientSession] = None) -> bytes | None:
     """处理 ET 与玩法请求, 按客户端回调顺序同步状态, 成功编码和写盘后再替换会话."""
+    from .hotfix_channel import require_hotfix
+    require_hotfix()
     if opcode == 100:  # Op_ping -> Op_pong
         c_time = decode_ping(body)
         s_time = int(time.time() * 1000)
@@ -3172,6 +3174,27 @@ async def handle_http_request(reader: asyncio.StreamReader, writer: asyncio.Stre
     logged_line = first_line.split('?')[0] if '/mix-sdk-api/pass/oss/' in first_line else first_line
     print(f"[HTTP 请求] {logged_line} (消息体 {len(req_body)} 字节)")
     path = first_line.split(' ')[1].split('?')[0]
+    if not is_gm and ('/hotfix/' in path or path.endswith(('.bytes', '.ys'))):
+        from .hotfix import hotfix_http_response
+        # 本地已发布资源先于原有远端分支处理, 保持 HEAD 和续传语义.
+        filename = Path(path).name
+        from .hotfix_channel import require_hotfix
+        try:
+            require_hotfix()
+        except (OSError, ValueError, KeyError, TypeError):
+            writer.write(hotfix_http_response(first_line.split(' ')[0], filename))
+            await writer.drain()
+            return
+        from .hotfix_channel import published_bundle
+        if not path.endswith('.ys') or published_bundle(filename) is not None:
+            method = first_line.split(' ')[0]
+            response = hotfix_http_response(method, filename, headers.get('range', ''), headers.get('if-range', ''))
+            writer.write(response)
+            await writer.drain()
+            from .hotfix_channel import record_transfer
+            head, sent_body = response.split(b'\r\n\r\n', 1)
+            record_transfer(filename, method, int(head.split(b' ', 2)[1]), len(sent_body))
+            return
     from .photo_upload import photo_http_response
     photo = photo_http_response(first_line, req_body, headers, get_user_manager())
     if photo is not None:
@@ -3186,6 +3209,8 @@ async def handle_http_request(reader: asyncio.StreamReader, writer: asyncio.Stre
         return
     remote = remote_resource_url(Path(path).name) if '/hotfix/' in path and path.endswith('.ys') else None
     if remote:
+        from .hotfix_channel import require_hotfix
+        require_hotfix()
         await stream_remote_resource(Path(path).name, writer, headers.get('range', ''))
         return
     elif path == '/gm' or path.startswith('/gm/'):

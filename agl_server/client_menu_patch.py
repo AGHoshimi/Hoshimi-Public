@@ -1,12 +1,10 @@
-"""菜单, 兑换码与世界聊天 Lua 适配, 保留原模块并覆盖指定回调."""
+"""菜单, 聊天与多维选人 Lua 适配, 保留原模块并覆盖指定回调."""
 
 import hashlib
-import json
-import re
-from functools import lru_cache
 
 from .proto_bridge import get_bridge
 from .gameplay_protocol import lua_value
+from .polyhedron_roster import extra_hero_lua_source
 
 MENU_SOURCE = r'''
 local originalRefresh = module.RefreshBtnOpen
@@ -131,28 +129,46 @@ function module:UpdateFriendsMainTab()
 end
 '''
 
+POLYHEDRON_SOURCE = r'''
+-- 所有多维角色均可作为队长, 名单按当前客户端配置生成.
+function module:GetHeroIDList()
+    local ids = {}
+    for _, id in ipairs(PolyhedronHeroCfg.all) do ids[#ids+1] = id end
+    return ids
+end
+'''
+
 SCRIPT_PATCHES = {
     'ChatMainView.lua': ('8f56b666e64d0df1b210bff4e8a1706ae3f04451ce24bc091eced2eda301ce60', CHAT_SOURCE),
     'MenuPopView.lua': ('e85b3a23fb18cd66ec93ed4ed7aedee26f73658e578b04a7202a055a7d6700b6', MENU_SOURCE),
+    'PolyhedronData.lua': ('1104af0bf8cac3a76eacac2bd3e69bd3eff2969ab17a5f6ea8878df569b8e04b', POLYHEDRON_SOURCE),
+    'PolyhedronHeroCfg.lua': ('6b2dfd49631409c8e4af461a1cc03355ba9efb36895a6d291a3ecd0ff14d6131', extra_hero_lua_source()),
     'SettingAction.lua': ('b0df563add85f6b3ac44837ccafdeba208981d73ffab33149c8b4c4a50738f7d', SETTING_SOURCE),
 }
 
 
 def patch_menu_script(name, data):
-    """包装已核对的模块, 客户端缓存中的同一补丁原样复用."""
+    """把原文或已知旧包装迁移到 v2, 保留原模块参数且避免重复包装."""
     expected, source = SCRIPT_PATCHES[name]
     if hashlib.sha256(data).hexdigest() != expected:
-        return _reuse_menu_script(name, data, expected)
-    wrapper = (
-        "local module=assert(loadstring(('" + data.hex()
-        + "'):gsub('..',function(v)return string.char(tonumber(v,16))end)))()\n"
-        + source + '\nreturn module'
-    )
+        data = unwrap_script(name, data, expected, source)
+    return compile_wrapper(data, source, 2)
+
+
+def compile_wrapper(data, source, version):
+    """只编译已验证原文与固定模板, 保留 v1 用于显式升级和回退识别."""
+    loader = "assert(loadstring(('" + data.hex() + "'):gsub('..',function(v)return string.char(tonumber(v,16))end)))"
+    prefix = 'local chunk=' + loader + ';setfenv(chunk,getfenv(1));local module=chunk(...)' if version == 2 else 'local module=' + loader + '()'
+    wrapper = prefix + '\n' + source + '\nreturn module'
     return get_bridge().run_lua_expr('string.dump(assert(loadstring(' + lua_value(wrapper) + ')),true)')
 
 
-def _reuse_menu_script(name, data, expected):
-    """只接受原文散列及完整包装都匹配的本服补丁, 不执行输入脚本."""
+def unwrap_script(name, data, expected, source):
+    """核对原文与已知包装, 兼容旧多维加载方式且不执行输入脚本."""
+    sources = (source,)
+    if name == 'PolyhedronHeroCfg.lua':
+        sources += (source.replace("local standards = HeroStandardSystemCfg or require('game/config/HeroStandardSystemCfg')",
+                                   "local standards = require('HeroStandardSystemCfg')", 1),)
     marker = b'1b4c4a'
     offset = 0
     while (position := data.find(marker, offset)) >= 0:
@@ -177,51 +193,13 @@ def _reuse_menu_script(name, data, expected):
                 continue
             if hashlib.sha256(original).hexdigest() != expected:
                 continue
-            if patch_menu_script(name, original) == data:
-                return data
+            if any(compile_wrapper(original, adapter, version) == data
+                   for adapter in sources for version in (1, 2)):
+                return original
     raise ValueError(f'{name} 构建不匹配')
 
 
-@lru_cache(maxsize=2)
 def menu_hotfix(manifest_raw, assets):
-    """核对本机脚本包后在内存生成界面热更和对应清单."""
-    import UnityPy
-
-    manifest = json.loads(manifest_raw)
-    rows = [row.split('|') for row in manifest['assetHashList'] if row.startswith('scripts64|')]
-    if len(rows) != 1 or len(rows[0]) != 3 or not re.fullmatch(r'[0-9a-f]{32}', rows[0][1]):
-        raise ValueError('scripts64 清单无效')
-    _, digest, size = rows[0]
-    path = assets / digest[0] / digest[1] / (digest + '.ys')
-    if not path.is_file():
-        path = assets / (digest + '.ys')
-    raw = path.read_bytes()
-    if len(raw) != int(size) or hashlib.md5(raw).hexdigest() != digest:
-        raise ValueError('scripts64 与本机清单不一致')
-    prefix = raw.find(b'UnityFS\0')
-    if prefix < 0:
-        raise ValueError('scripts64 格式无效')
-    env = UnityPy.load(raw[prefix:])
-    found = set()
-    for obj in env.objects:
-        if obj.type.name != 'TextAsset':
-            continue
-        asset = obj.read()
-        if asset.m_Name not in SCRIPT_PATCHES:
-            continue
-        if asset.m_Name in found:
-            raise ValueError('热更脚本重复')
-        original = asset.m_Script.encode('utf-8', errors='surrogateescape')
-        asset.m_Script = patch_menu_script(asset.m_Name, original).decode('utf-8', errors='surrogateescape')
-        asset.save()
-        obj.assets_file.mark_changed()
-        found.add(asset.m_Name)
-    if found != set(SCRIPT_PATCHES):
-        raise ValueError('缺少热更脚本')
-    patched = raw[:prefix] + next(iter(env.files.values())).save(packer='original')
-    patch_digest = hashlib.md5(patched).hexdigest()
-    original_row = '|'.join(rows[0])
-    manifest['assetHashList'] = [f'scripts64|{patch_digest}|{len(patched)}' if row == original_row else row
-                               for row in manifest['assetHashList']]
-    encoded = json.dumps(manifest, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    return encoded, patch_digest, patched
+    """保留原调用入口, 下发完整的持久发行快照."""
+    from .hotfix_channel import current_hotfix
+    return current_hotfix(manifest_raw, assets)
