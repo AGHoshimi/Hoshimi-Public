@@ -26,13 +26,15 @@ _ISOLATED = {
 def _rules() -> dict:
     """将事件池的分支, 触发时机和章节联动整理为服务端可执行的步骤."""
     return read_client_data('''(function()
-    local r={walk={},interact={},events={},artifacts={},debuffs={},weights={},
-             stone={},globals={},initial={},second={},third={}}
+    local r={walk={},interact={},events={},artifacts={},debuffs={},weights={},bullet_max=3,
+             stone={},moves={},unchanged={},globals={},initial={},second={},third={}}
     local hex=require('WarchessHexCfg')
     for _,id in ipairs(hex.all) do
         local cell=hex[id]
         if cell.stonecanmove==1 then r.stone[tostring(id)]=true end
         if cell.move==1 and cell.interact~=2 then r.walk[tostring(id)]=true end
+        r.moves[tostring(id)]=cell.move
+        r.unchanged[tostring(id)]=cell.unchanged_hex==1
         r.interact[tostring(id)]=cell.interact
     end
     local items=require('WarchessItemCfg')
@@ -64,9 +66,11 @@ def _rules() -> dict:
             elseif op==10405 then event.stop=true
             elseif op==10101 then step={log=cmd[2]}
             elseif op==10106 then step={once=op}
+            elseif op==10902 then step={tally=cmd[2]}
             elseif op==10901 then event.limit=cmd[2] event.replace=cmd[3] step={here=true,tag=cmd[3]}
             elseif op==12001 or op==12002 then step={clear=op-11995}
             elseif op==12003 then step={activate=cmd[2]}
+            elseif op==15002 then step={clear_type=cmd[2]}
             elseif op==15001 then event.seal=cmd[2]
             elseif op==16001 then event.push={cmd[2],cmd[3],cmd[4],cmd[5]}
             elseif op==16002 or op==16005 then event.landing={cmd[2],cmd[3],cmd[4],cmd[5]}
@@ -86,11 +90,28 @@ def _rules() -> dict:
                 step={here=true,states={cmd[4]}}
             elseif op==10601 and branch then
                 if not parse(event,branch) then return false end
+            elseif op==10601 then
+                local states={}
+                for _,branch in ipairs(cmd[2]) do
+                    local variant={}
+                    if not parse(variant,branch[2]) then return false end
+                    states[tostring(branch[1])]=variant
+                end
+                step={choose=states}
             elseif op==10602 then
                 if not parse(event,cmd[2]) then return false end
-            elseif op==11004 then event.stock=cmd[2]
-            elseif op==11005 then event.empty=cmd[3]
-            elseif op==11006 then event.charge=true
+            elseif op==11001 or op==11002 then
+            elseif op==11003 then step={reflect={cmd[2][1],cmd[2][2]}}
+            elseif op==11004 then step={stock=cmd[2]}
+            elseif op==11005 then step={threshold=cmd[2],status=cmd[3]}
+            elseif op==11006 then step={ammo=true} event.charge=true
+            elseif op==13001 then step={current=true}
+            elseif op==13003 then step={boss={cmd[2][1],cmd[2][2],cmd[3]}}
+            elseif op==13004 then step={clear_boss=true}
+            elseif op==13005 then event.stop=true
+            elseif op==13006 then event.damage=cmd[2]
+            elseif op==13007 then step={region={cmd[2][1],cmd[2][2],cmd[3],cmd[4]}}
+            elseif op==13010 then event.complete=true
             elseif op>=10101 and op<=10108 then event.story=true
             elseif op==10000 then event.story=true
             elseif op~=16007 and op~=10307 and op~=10701 and op~=10702 and op~=10703 then return false end
@@ -129,28 +150,28 @@ def _rules() -> dict:
         end
     end
     local globals=require('WarchessGlobalCfg')
-    local chapters=require('ChapterClientCfg')
-    for _,id in ipairs(chapters.all) do
-        local chapter=chapters[id]
-        if chapter.desc=='因果观测' then
-            for _,map in ipairs(chapter.chapter_list) do r.initial[tostring(map)]=setmetatable({},{json_array=true}) end
-        end
+    local levels=require('WarchessLevelCfg')
+    for _,id in ipairs(levels.all) do
+        r.initial[tostring(id)]=setmetatable({},{json_array=true})
     end
     for _,id in ipairs(globals.all) do
         local cfg=globals[id]
         local initial=r.initial[tostring(cfg.map_id)]
-        if initial then
-            local kind,p=cfg.sub_type,cfg.params
-            local rule={chapter=cfg.map_id,kind=kind,success={},failure={}}
-            if kind==201 or kind==601 then rule.limit=p[1]
-            elseif kind==701 or kind==1001 then rule.points=p
-            elseif kind==702 then rule.points=p[1] rule.indicator=p[2]
-            elseif kind==901 then rule.paint=p[4] end
-            if kind==101 or kind==201 or kind==1001 then table.insert(initial,id) end
-            if not parse(rule.success,cfg.event_list) then error('invalid chess global') end
-            if type(cfg.event_list2)=='table' and not parse(rule.failure,cfg.event_list2) then error('invalid chess reset') end
-            r.globals[tostring(id)]=rule
+        local kind,p=cfg.sub_type,cfg.params
+        local rule={chapter=cfg.map_id,type=cfg.type,kind=kind,params=p,
+                    success={},failure={}}
+        if kind==201 or kind==601 then rule.limit=p[1]
+        elseif kind==301 then rule.item=p[1] rule.limit=p[2]
+        elseif kind==701 or kind==1001 then rule.points=p
+        elseif kind==702 then rule.points=p[1] rule.indicator=p[2]
+        elseif kind==801 then rule.limit=p[1]
+        elseif kind==901 then rule.paint=p[4] end
+        if initial and (kind==101 or kind==201 or kind==301 or kind==801 or kind==1001) then
+            table.insert(initial,id)
         end
+        if not parse(rule.success,cfg.event_list) then error('invalid chess global '..tostring(id)) end
+        if type(cfg.event_list2)=='table' and not parse(rule.failure,cfg.event_list2) then error('invalid chess reset '..tostring(id)) end
+        r.globals[tostring(id)]=rule
     end
     return r
 end)()''')
@@ -256,7 +277,7 @@ def _restore(chapters: dict, chapter: int, board: tuple) -> tuple:
         fog = [0] * ((width * height + 31) // 32)
         _reveal(fog, board, start)
         chapters[key] = dict(pos=dict(x=start[0], z=start[1]), direction=0, changes=[], items={},
-                             artifacts=[], fog=fog, detector=[], hp=100, hp_list=[])
+                             artifacts=[], fog=fog, detector=[], boss=[], hp=100, hp_list=[])
     row = chapters[key]
     if (not isinstance(row, dict) or _position(row['pos']) not in cells
             or not _uint(row['direction']) or row['direction'] >= 6
@@ -273,6 +294,12 @@ def _restore(chapters: dict, chapter: int, board: tuple) -> tuple:
                    or type(n) is not int or not 0 <= n < 2**32 for k, n in row['items'].items())
             or not isinstance(row['detector'], list) or any(not _uint(n) for n in row['detector'])
             or row['detector'] and tuple(row['detector']) not in cells or not _uint(row['hp']) or row['hp'] > 100):
+        raise ValueError('旧战棋存档无效')
+    if not isinstance(row.get('boss', []), list) or any(not _uint(n) for n in row.get('boss', [])):
+        raise ValueError('旧战棋存档无效')
+    if row.get('boss') and (len(row['boss']) != 2 or tuple(row['boss']) not in cells):
+        raise ValueError('旧战棋存档无效')
+    if not isinstance(row.get('complete', False), bool):
         raise ValueError('旧战棋存档无效')
     changes = {}
     for change in row['changes']:
@@ -317,7 +344,9 @@ def _cell(board: tuple, changes: dict, point: tuple) -> tuple:
     """扩展格从 1 开始编号, 缺少独立状态配置时按基础地格判断通行和交互."""
     change = changes.get(point, {})
     tag = change.get('tag', 0)
-    cell = board[3][tag - 1] if tag else board[2][point]
+    cell = dict(board[3][tag - 1] if tag else board[2][point])
+    if 'rotation' in change:
+        cell['rotationY'] = change['rotation']
     status = change.get('state', cell['status'])
     key = cell['typeID'] * 10 + status
     if not status or str(key) not in _rules()['interact']:
@@ -337,16 +366,20 @@ def _event(board: tuple, changes: dict, point: tuple) -> dict:
     return event
 
 
-def _change(row: dict, changes: dict, board: tuple, point: tuple, tag: int, status: int = 0) -> dict:
-    """只替换指定格子的显示状态, 保留不可重复领取标记."""
+def _change(row: dict, changes: dict, board: tuple, point: tuple, tag: int, status: int = 0,
+            reset: bool = False) -> dict:
+    """更新指定格子的模板或状态, 默认保留属性并只记录不可重复领取标记."""
     if point not in board[2] or not 0 <= tag <= len(board[3]):
         raise ValueError('旧战棋事件目标无效')
-    if point not in changes:
+    created = point not in changes
+    if created:
         changes[point] = dict(pos=dict(x=point[0], z=point[1]))
         row['changes'].append(changes[point])
     cell = board[3][tag-1] if tag else board[2][point]
     change = changes[point]
-    change.update(tag=tag, state=status, rotation=cell['rotationY'], attribute=[])
+    change.update(tag=tag, state=status)
+    if created or reset:
+        change.update(rotation=cell['rotationY'], attribute=[])
     return change
 
 
@@ -371,35 +404,40 @@ def _record(row: dict, changes: dict, point: tuple, kind: str, value: int) -> No
 
 
 def _init_events(row: dict, changes: dict, chapter: int, board: tuple) -> None:
-    """旧档只补缺失的开场布局, 保留已操作的格子和开箱记录."""
+    """恢复活动开关并执行开场事件, 旧档补入后续新增的被动事件."""
     rules = _rules()
+    row.setdefault('boss', [])
+    row.setdefault('complete', False)
     if row.get('events') is None:
         row.pop('events', None)
-    if str(chapter) not in rules['initial']:
+    initial = rules['initial'].get(str(chapter), [])
+    if not initial and str(chapter) not in rules['initial']:
         return
-    if 'events' in row:
-        for key, progress in row['events'].items():
-            rule = rules['globals'][key]
-            if rule['chapter'] != chapter or not _uint(progress) or (
-                    rule['kind'] in (701, 702) and progress >= len(rule['points'])):
-                raise ValueError('战棋全局事件进度无效')
-        return
-    # 只迁移误入画中且没有进行战斗或操作机关的旧档, 保留雾图和已开宝箱.
-    if (chapter in _ISOLATED and _position(row['pos']) in _ISOLATED[chapter]
-            and 'pending' not in row and all(c.get('box') for c in changes.values())):
-        start = board[4]
-        row['pos'] = dict(x=start[0], z=start[1])
-        _reveal(row['fog'], board, start)
-    row['events'] = {}
-    for event_id in rules['initial'][str(chapter)]:
-        rule = rules['globals'][str(event_id)]
-        row['events'][str(event_id)] = 0
+    migrated = 'events' not in row
+    if migrated:
+        # 只迁移误入画中且没有进行战斗或操作机关的旧档, 保留雾图和已开宝箱.
+        if (chapter in _ISOLATED and _position(row['pos']) in _ISOLATED[chapter]
+                and 'pending' not in row and all(c.get('box') for c in changes.values())):
+            start = board[4]
+            row['pos'] = dict(x=start[0], z=start[1])
+            _reveal(row['fog'], board, start)
+        row['events'] = {}
+    for key, progress in row['events'].items():
+        rule = rules['globals'].get(key)
+        if (not rule or rule['chapter'] != chapter or not _uint(progress) or (
+                rule['kind'] in (701, 702) and progress >= len(rule['points']))):
+            raise ValueError('战棋全局事件进度无效')
+    for event_id in initial:
+        key = str(event_id)
+        rule = rules['globals'][key]
         if rule['kind'] == 101:
-            for step in rule['success'].get('steps', []):
-                target = step['x'], step['z']
-                if target not in changes:
-                    _replace(row, changes, board, target, step['tag'])['attribute'] = [*target, 0]
-    _update_progress(row, chapter)
+            if migrated or key in row['events']:
+                row['events'].pop(key, None)
+                _apply_steps(row, changes, board, _position(row['pos']), rule['success'], trigger=False)
+        elif migrated:
+            row['events'][key] = 0
+    _update_progress(row, chapter, changes, board)
+    _trigger_globals(row, changes, board)
     pos = _position(row['pos'])
     if _cell(board, changes, pos)[0]['typeID'] == 20601:
         start = next(p for p in sorted(board[2], key=lambda p: (p[1], p[0]))
@@ -411,7 +449,7 @@ def _init_events(row: dict, changes: dict, chapter: int, board: tuple) -> None:
 def _replace(row: dict, changes: dict, board: tuple, point: tuple, tag: int) -> dict:
     """替换格子并读取目标模板状态."""
     cell = board[3][tag - 1] if tag else board[2][point]
-    return _change(row, changes, board, point, tag, cell['status'])
+    return _change(row, changes, board, point, tag, cell['status'], reset=True)
 
 
 def _extra(board: tuple, changes: dict, point: tuple, group: str = 'second') -> dict:
@@ -427,6 +465,13 @@ def _clear_group(row: dict, group: int) -> None:
             del row['events'][key]
 
 
+def _clear_type(row: dict, kind: int) -> None:
+    """按全局事件顶层类型清理活动实例."""
+    for key in list(row['events']):
+        if _rules()['globals'][key]['type'] == kind:
+            del row['events'][key]
+
+
 def _activate(row: dict, event_id: int) -> None:
     """按脚本切换活动机关, 重置指定事件的进度."""
     key = str(event_id)
@@ -438,7 +483,7 @@ def _activate(row: dict, event_id: int) -> None:
     row['events'][key] = rule.get('limit', 0)
 
 
-def _update_progress(row: dict, chapter: int) -> None:
+def _update_progress(row: dict, chapter: int, changes: dict, board: tuple) -> None:
     """按本章宝箱权重更新待触发的进度剧情, 已触发的剧情不在重登时重播."""
     if 'events' not in row:
         return
@@ -449,8 +494,49 @@ def _update_progress(row: dict, chapter: int) -> None:
         if rule['kind'] == 201:
             if score >= rule['limit']:
                 del row['events'][key]
+                _apply_steps(row, changes, board, _position(row['pos']), rule['success'], trigger=False)
             else:
                 row['events'][key] = score
+
+
+def _trigger_globals(row: dict, changes: dict, board: tuple) -> None:
+    """触发达到物品或累计阈值的全局事件, 处理连锁解锁."""
+    if 'events' not in row:
+        return
+    while True:
+        ready = []
+        for key in list(row['events']):
+            rule = _rules()['globals'][key]
+            if rule['kind'] in (301, 801) and row['events'][key] >= rule['limit']:
+                ready.append((int(key), key, rule))
+        if not ready:
+            return
+        _, key, rule = min(ready)
+        if key not in row['events']:
+            continue
+        del row['events'][key]
+        _apply_steps(row, changes, board, _position(row['pos']), rule['success'], trigger=False)
+
+
+def _item_change(row: dict, changes: dict, board: tuple, item: int, delta: int, trigger: bool = True) -> int:
+    """修改背包并同步证据类全局事件进度, 返回错误码."""
+    key = str(item)
+    current = row['items'].get(key, 0)
+    value = current + delta
+    if not 0 <= value < 2**32:
+        return 6603
+    if value:
+        row['items'][key] = value
+    else:
+        row['items'].pop(key, None)
+    if delta > 0:
+        for event_key in list(row.get('events', {})):
+            rule = _rules()['globals'][event_key]
+            if rule['kind'] == 301 and rule.get('item') == item:
+                row['events'][event_key] += delta
+    if trigger:
+        _trigger_globals(row, changes, board)
+    return 0
 
 
 def _advance(row: dict, changes: dict, board: tuple, point: tuple, walking: bool) -> bool:
@@ -463,7 +549,9 @@ def _advance(row: dict, changes: dict, board: tuple, point: tuple, walking: bool
         kind = rule['kind']
         success = True
         if kind == 101:
+            _apply_steps(row, changes, board, point, rule['success'], trigger=False)
             del row['events'][key]
+            _trigger_globals(row, changes, board)
             continue
         if kind == 601:
             if not walking:
@@ -510,7 +598,11 @@ def _advance(row: dict, changes: dict, board: tuple, point: tuple, walking: bool
         else:
             continue
         del row['events'][key]
-        _apply_steps(row, changes, board, point, rule['success' if success else 'failure'])
+        current = _apply_steps(row, changes, board, point,
+                               rule['success' if success else 'failure'], trigger=False)
+        _trigger_globals(row, changes, board)
+        if current:
+            _slide(row, changes, board)
     return stop
 
 
@@ -570,10 +662,12 @@ def _reset_stones(row: dict, changes: dict, board: tuple, step: dict) -> None:
         _replace(row, changes, board, (x, z), tag)['attribute'] = [x, z, 0]
 
 
-def _apply_steps(row: dict, changes: dict, board: tuple, point: tuple, event: dict) -> None:
-    """顺序执行替换, 状态循环和旋转, 各联动格独立读取自己的原状态."""
+def _apply_steps(row: dict, changes: dict, board: tuple, point: tuple, event: dict,
+                 trigger: bool = True) -> bool:
+    """顺序执行事件步骤, 返回是否请求沿洋流继续滑动."""
+    current = False
     for step in event.get('steps', []):
-        if 'events' not in row and ('clear' in step or 'activate' in step):
+        if 'events' not in row and any(k in step for k in ('clear', 'activate', 'clear_type', 'tally')):
             raise ValueError('旧战棋活动事件无效')
         if 'clear' in step:
             _clear_group(row, step['clear'])
@@ -581,9 +675,48 @@ def _apply_steps(row: dict, changes: dict, board: tuple, point: tuple, event: di
         if 'activate' in step:
             _activate(row, step['activate'])
             continue
+        if 'clear_type' in step:
+            _clear_type(row, step['clear_type'])
+            continue
+        if 'tally' in step:
+            for key in list(row['events']):
+                if _rules()['globals'][key]['kind'] == 801:
+                    row['events'][key] += step['tally']
+            continue
         if 'log' in step or 'once' in step:
             kind = 'log' if 'log' in step else 'once'
             _record(row, changes, point, kind, step[kind])
+            continue
+        if 'stock' in step:
+            change = changes.get(point)
+            if change is None:
+                change = _change(row, changes, board, point, 0, board[2][point]['status'])
+            attributes = list(change.get('attribute', []))
+            if attributes:
+                attributes[0] = step['stock']
+            else:
+                attributes = [step['stock']]
+            change['attribute'] = attributes
+            continue
+        if 'ammo' in step:
+            change = changes.get(point)
+            if change is None:
+                change = _change(row, changes, board, point, 0, board[2][point]['status'])
+            attributes = list(change.get('attribute', []))
+            stock = attributes[0] if attributes else 0
+            maximum = _rules().get('bullet_max', 3)
+            amount = min(maximum - row['items'].get(str(_BULLET), 0), stock)
+            amount = max(0, amount)
+            attributes = [(stock - amount)] + attributes[1:]
+            change['attribute'] = attributes
+            if _item_change(row, changes, board, _BULLET, amount, trigger=False):
+                raise ValueError('旧战棋弹药溢出')
+            continue
+        if 'threshold' in step:
+            change = changes.get(point)
+            attributes = change.get('attribute', []) if change else []
+            if step['threshold'] >= (attributes[0] if attributes else 0):
+                _set_state(row, changes, board, point, step['status'])
             continue
         if 'stones' in step:
             _reset_stones(row, changes, board, step)
@@ -595,6 +728,60 @@ def _apply_steps(row: dict, changes: dict, board: tuple, point: tuple, event: di
                     change = changes[target]
                     change['state'] = 3 - change['state']
             continue
+        if 'boss' in step:
+            x, z, tag = step['boss']
+            target = x, z
+            if target not in board[2] or not 0 < tag <= len(board[3]):
+                raise ValueError('旧战棋 Boss 目标无效')
+            if target == _position(row['pos']):
+                for dx, dz in _STEPS:
+                    candidate = x + dx, z + dz
+                    if candidate in board[2]:
+                        cell, _ = _cell(board, changes, candidate)
+                        if _rules()['interact'].get(str(cell['typeID'])) == 0:
+                            target = candidate
+                            break
+            if row['boss']:
+                _replace(row, changes, board, tuple(row['boss']), 0)
+            row['boss'] = [target[0], target[1]]
+            _replace(row, changes, board, target, tag)
+            continue
+        if 'clear_boss' in step:
+            if row['boss']:
+                _replace(row, changes, board, tuple(row['boss']), 0)
+                row['boss'] = []
+            continue
+        if 'region' in step:
+            x, z, radius, phase = step['region']
+            if not _uint(radius) or radius > 20 or not 0 <= phase <= len(board[3]):
+                raise ValueError('旧战棋 Boss 区域无效')
+            restored = []
+            for dx in range(-radius, radius + 1):
+                for dz in range(max(-radius, dx - radius), min(radius, dx + radius) + 1):
+                    target = x + dx, z + dz
+                    if target not in board[2]:
+                        continue
+                    cell, _ = _cell(board, changes, target)
+                    if not _rules()['unchanged'].get(str(cell['typeID'])):
+                        continue
+                    _replace(row, changes, board, target, phase)
+                    if not phase:
+                        restored.append(target)
+            if not phase and _position(row['pos']) in restored:
+                pos = _position(row['pos'])
+                if _cell(board, changes, pos)[0]['paramList']:
+                    if _apply_steps(row, changes, board, pos, _event(board, changes, pos), trigger=False):
+                        current = True
+            continue
+        if 'reflect' in step:
+            continue
+        if 'current' in step:
+            current = True
+            continue
+        if 'choose' in step:
+            branch = step['choose'].get(str(_state(board, changes, point)), {})
+            current = _apply_steps(row, changes, board, point, branch, trigger=False) or current
+            continue
         target = point if step.get('here') else (step['x'], step['z'])
         if target not in board[2] or not 0 <= step.get('tag', 0) <= len(board[3]):
             raise ValueError('旧战棋事件目标无效')
@@ -604,7 +791,7 @@ def _apply_steps(row: dict, changes: dict, board: tuple, point: tuple, event: di
             continue
         if 'branches' in step:
             branch = step['branches'].get(str(_state(board, changes, target)), {})
-            _apply_steps(row, changes, board, point, branch)
+            current = _apply_steps(row, changes, board, point, branch, trigger=False) or current
             continue
         if 'tag' in step:
             _replace(row, changes, board, target, step['tag'])
@@ -621,36 +808,47 @@ def _apply_steps(row: dict, changes: dict, board: tuple, point: tuple, event: di
             index = states.index(change['state']) + 1 if change['state'] in states else 0
             change['state'] = states[index % len(states)]
     if 'box' in event:
+        if point not in changes:
+            _change(row, changes, board, point, 0, board[2][point]['status'])
         changes[point]['box'] = event['box']
+    if trigger:
+        _trigger_globals(row, changes, board)
+    return current
 
 
 def _finish_event(row: dict, changes: dict, board: tuple, point: tuple, event: dict) -> int:
     """同一事件的物品与地格同时生效, 需要战斗的事件延迟到首次获胜."""
     items = row['items']
     if 'item' in event:
-        key = str(event['item'])
-        if event['amount'] <= 0 or items.get(key, 0) + event['amount'] >= 2**32:
+        if event['amount'] <= 0:
             return 6603
-        items[key] = items.get(key, 0) + event['amount']
+        if _item_change(row, changes, board, event['item'], event['amount'], trigger=False):
+            return 6603
     if 'debuff' in event:
         if str(event['debuff']) not in _rules()['debuffs']:
             return 6603
         if event['debuff'] not in row['artifacts']:
             row['artifacts'].append(event['debuff'])
     _apply_steps(row, changes, board, point, event)
-    if 'charge' in event:
-        change = changes.get(point)
-        if change is None:
-            return 6603
-        stock = event.get('stock') or (change['attribute'] or [0])[0]
-        amount = min(stock, 3 - items.get(str(_BULLET), 0))
-        if amount <= 0:
-            return 6603
-        items[str(_BULLET)] = items.get(str(_BULLET), 0) + amount
-        change['attribute'] = [stock - amount]
-        if stock == amount and 'empty' in event:
-            change['state'] = event['empty']
+    if 'damage' in event:
+        row['hp'] = max(0, row['hp'] - event['damage'])
+    if 'complete' in event:
+        row['complete'] = True
     return 0
+
+
+def _has_step(event: dict, key: str) -> bool:
+    """读取解析后的分支步骤是否包含指定动作."""
+    for step in event.get('steps', []):
+        if key in step:
+            return True
+        for branch in step.get('choose', {}).values():
+            if _has_step(branch, key):
+                return True
+        for branch in step.get('branches', {}).values():
+            if _has_step(branch, key):
+                return True
+    return False
 
 
 def _map_page(row: dict, board: tuple, cfg: dict) -> dict:
@@ -670,15 +868,36 @@ def _map_page(row: dict, board: tuple, cfg: dict) -> dict:
     if pending.get('team'):
         page.update(teams_pos=pending['pos'], teams=pending['team'])
     if 2 in cfg['extra_gameplay']:
-        page['extra_gameplay'] = dict(ocean_gameplay=dict(research_vessel_hp=row['hp'], detector_pos=row['detector']))
+        page['extra_gameplay'] = dict(ocean_gameplay=dict(
+            research_vessel_hp=row['hp'], detector_pos=row['detector'], boss_pos=row.get('boss', [])))
     return page
 
 
 def _move(row: dict, changes: dict, board: tuple, path: list, before: list) -> int:
     """按路径逐步验证方向和通行性, 请求失败时由外层丢弃整个副本."""
-    last = _position(row['pos'])
     if not path:
         return 6604
+    if row['detector']:
+        last = tuple(row['detector'])
+        for i, point in enumerate(path):
+            pos = _position(point)
+            if pos not in board[2]:
+                return 6602
+            if i == 0 and pos == last and len(path) > 1:
+                continue
+            if (pos[0] - last[0], pos[1] - last[1]) not in _STEPS:
+                return 6601
+            cell, key = _cell(board, changes, pos)
+            moves = _rules()['moves']
+            if not moves.get(str(key), moves.get(str(cell['typeID']), 0)):
+                return 6604
+            last = pos
+            _reveal(row['fog'], board, pos)
+        row['detector'] = [last[0], last[1]]
+        return 0
+    if row['hp'] <= 0 or row.get('complete'):
+        return 6603
+    last = _position(row['pos'])
     for i, point in enumerate(path):
         pos = _position(point)
         if pos not in board[2]:
@@ -696,15 +915,107 @@ def _move(row: dict, changes: dict, board: tuple, path: list, before: list) -> i
                 return 6604
         _reveal(row['fog'], board, pos)
         row.update(pos=point, direction=_STEPS.index(step))
-        if event and _finish_event(row, changes, board, pos, event):
-            return 6604
+        if event:
+            code = _finish_event(row, changes, board, pos, event)
+            if code:
+                return code
         if event.get('debuff'):
             before.append((49011, dict(pos=point, tag=changes[pos]['tag'], event_id=10205, attribute=[event['debuff']])))
         stop = _advance(row, changes, board, pos, True)
+        if _has_step(event, 'current'):
+            _slide(row, changes, board)
+            stop = True
         if stop or event.get('stop') or event.get('debuff') or _position(row['pos']) != pos:
+            break
+        if row['hp'] <= 0 or row.get('complete'):
             break
         last = pos
     row.pop('pending', None)
+    return 0
+
+
+def _slide(row: dict, changes: dict, board: tuple, direction: int | None = None) -> None:
+    """沿洋流方向逐格滑行, 每格执行 second 事件并在阻挡处结算命中."""
+    if row['hp'] <= 0 or row.get('complete'):
+        return
+    pos = _position(row['pos'])
+    if direction is None:
+        cell, _ = _cell(board, changes, pos)
+        direction = (6 - int(cell.get('rotationY', 0)) // 60) % 6
+    visited = set()
+    for _ in range(board[0] * board[1] * 8):
+        if (pos, direction) in visited or row['hp'] <= 0 or row.get('complete'):
+            return
+        visited.add((pos, direction))
+        dx, dz = _STEPS[direction]
+        target = pos[0] + dx, pos[1] + dz
+        if target not in board[2]:
+            return
+        cell, key = _cell(board, changes, target)
+        event = _extra(board, changes, target, 'second')
+        moves = _rules()['moves']
+        if not moves.get(str(key), moves.get(str(cell['typeID']), 0)):
+            if event:
+                _finish_event(row, changes, board, target, event)
+            return
+        row.update(pos=dict(x=target[0], z=target[1]), direction=direction)
+        _reveal(row['fog'], board, target)
+        pos = target
+        if not event:
+            continue
+        code = _finish_event(row, changes, board, target, event)
+        if code or event.get('stop') or row['hp'] <= 0 or row.get('complete'):
+            return
+        if _has_step(event, 'current'):
+            new_cell, _ = _cell(board, changes, target)
+            direction = (6 - int(new_cell.get('rotationY', 0)) // 60) % 6
+
+
+def _fire(row: dict, changes: dict, board: tuple, cfg: dict) -> int:
+    """从角色朝向发射一枚炮弹, 结算反射链和命中后的地图变化."""
+    bullet = str(_BULLET)
+    if 1 not in cfg['extra_gameplay'] or not 0 < row['items'].get(bullet, 0) <= 3:
+        return 6603
+    if row['hp'] <= 0 or row.get('complete'):
+        return 6603
+    pos = _position(row['pos'])
+    direction = row['direction']
+    visited = set()
+    for _ in range(board[0] * board[1] * 8):
+        if (pos, direction) in visited:
+            break
+        visited.add((pos, direction))
+        dx, dz = _STEPS[direction]
+        target = pos[0] + dx, pos[1] + dz
+        if target not in board[2]:
+            break
+        cell, key = _cell(board, changes, target)
+        moves = _rules()['moves'].get(str(key), _rules()['moves'].get(str(cell['typeID']), 0))
+        event = _extra(board, changes, target, 'second')
+        if not event:
+            if moves:
+                pos = target
+                continue
+            break
+        if _finish_event(row, changes, board, target, event):
+            return 6603
+        if row.get('complete'):
+            break
+        reflection = next((step['reflect'] for step in event.get('steps', []) if 'reflect' in step), None)
+        if reflection is None:
+            break
+        low, high = sorted(reflection)
+        tile_dir = int(cell.get('rotationY', 0)) // 60
+        combined = (direction + tile_dir) % 6
+        if combined == low:
+            direction = (high - tile_dir) % 6
+        elif combined == high:
+            direction = (low - tile_dir) % 6
+        else:
+            break
+        pos = target
+    if _item_change(row, changes, board, _BULLET, -1):
+        return 6603
     return 0
 
 
@@ -736,6 +1047,13 @@ def _touch(user: dict, row: dict, changes: dict, board: tuple, request: dict) ->
     x, z = _position(row['pos'])
     if point not in board[2]:
         return 6602, [], []
+    if request['type'] == 2:
+        # 洋流在 49004 已结算完整滑行和阻挡格事件, 49006 type=2 只由客户端确认动画终点.
+        if point != (x, z) and (point[0] - x, point[1] - z) not in _STEPS:
+            return 6601, [], []
+        if not _cell(board, changes, point)[0]['paramList']:
+            return 6603, [], []
+        return 0, [], []
     if (point[0] - x, point[1] - z) not in _STEPS:
         return 6601, [], []
     cell, key = _cell(board, changes, point)
@@ -802,17 +1120,20 @@ def _touch(user: dict, row: dict, changes: dict, board: tuple, request: dict) ->
             return 6603, [], []
         if items.get(key, 0) < event['amount']:
             return 6607, [], []
-        items[key] -= event['amount']
+        if _item_change(row, changes, board, event['cost'], -event['amount'], trigger=False):
+            return 6603, [], []
     code = _finish_event(row, changes, board, point, event)
     if code:
         return code, [], []
     _advance(row, changes, board, point, False)
+    if _has_step(event, 'current'):
+        _slide(row, changes, board)
     if 'box' in event:
-        _update_progress(row, int(user['legacy_chess']['active']))
+        _update_progress(row, int(user['legacy_chess']['active']), changes, board)
     return 0, [], after
 
 
-def _switch_ship(row: dict, board: tuple, kind: int) -> int:
+def _switch_ship(row: dict, changes: dict, board: tuple, kind: int) -> int:
     """探测器放置在船尾的相邻格, 回收后恢复船只控制."""
     if kind == 1:
         if not row['detector']:
@@ -825,9 +1146,14 @@ def _switch_ship(row: dict, board: tuple, kind: int) -> int:
         return 6614
     x, z = _position(row['pos'])
     dx, dz = _STEPS[(row['direction'] + 3) % 6]
-    if (x + dx, z + dz) not in board[2] or board[2][x + dx, z + dz]['typeID'] == 10100:
+    target = x + dx, z + dz
+    if target not in board[2]:
         return 6612
-    row['detector'] = [x + dx, z + dz]
+    cell, key = _cell(board, changes, target)
+    moves = _rules()['moves']
+    if not moves.get(str(key), moves.get(str(cell['typeID']), 0)):
+        return 6612
+    row['detector'] = [target[0], target[1]]
     return 0
 
 
@@ -835,12 +1161,15 @@ def _restart_chapter(chapters: dict, chapter: int) -> None:
     """结束本轮因果观测, 重建机关并继承已领宝箱, 日志及首次完成记录."""
     board = _board(chapter)
     previous, _ = _restore(chapters, chapter, board)
-    fresh, _ = _restore({}, chapter, board)
-    fresh['changes'].extend(c for c in previous['changes'] if c.get('box'))
+    fresh, fresh_changes = _restore({}, chapter, board)
+    for change in previous['changes']:
+        if change.get('box'):
+            fresh['changes'].append(change)
+            fresh_changes[_position(change['pos'])] = change
     for field in ('logs', 'once'):
         if field in previous:
             fresh[field] = previous[field]
-    _update_progress(fresh, chapter)
+    _update_progress(fresh, chapter, fresh_changes, board)
     chapters[str(chapter)] = fresh
 
 
@@ -891,11 +1220,10 @@ def legacy_chess_request(user: dict, command: int, request: dict) -> tuple:
     elif command == 49014:
         return dict(result=0), [(49013, dict(hp_list=row['hp_list']))], []
     elif command == 49016:
-        if 1 not in cfg['extra_gameplay'] or not 0 < row['items'].get(str(_BULLET), 0) <= 3:
-            return dict(result=6603), [], []
-        row['items'][str(_BULLET)] -= 1
+        code = _fire(row, changes, board, cfg)
+        return dict(result=code), [], []
     elif command == 49024:
-        code = _switch_ship(row, board, request['type']) if 2 in cfg['extra_gameplay'] else 6612
+        code = _switch_ship(row, changes, board, request['type']) if 2 in cfg['extra_gameplay'] else 6612
     else:
         raise ValueError('未知旧战棋请求')
     return dict(result=code), [], []

@@ -59,13 +59,88 @@ def _opened(activities: list[dict]) -> dict[int, int]:
             and row.get('state', 1) == 1 and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)}
 
 
+def _projection(user: dict) -> dict:
+    """恢复账号当前展示期和切换审计, 拒绝损坏的投影记录."""
+    raw = user.get('marble_projection')
+    if raw is None:
+        return {'activity_id': 0, 'audit': []}
+    if not isinstance(raw, dict):
+        raise ValueError('轨道弹珠投影记录无效')
+    activity = raw.get('activity_id', 0)
+    audit = raw.get('audit', [])
+    if (type(activity) is not int or activity and activity not in _catalog()
+            or not isinstance(audit, list) or any(not isinstance(row, dict) for row in audit)):
+        raise ValueError('轨道弹珠投影记录无效')
+    return {'activity_id': activity, 'audit': audit}
+
+
+def _record_projection(user: dict, activity: int, source: str, operator: str | None = None,
+                       now: int | None = None) -> int:
+    """写入当前投影, 仅在活动编号变化时追加账号级审计."""
+    state = _projection(user)
+    previous = state['activity_id']
+    if previous != activity:
+        state['audit'].append({
+            'time': int(time.time()) if now is None else now,
+            'target_uid': user.get('uid'),
+            'from_activity_id': previous or None,
+            'to_activity_id': activity,
+            'source': source,
+            'operator': operator,
+        })
+        state['activity_id'] = activity
+    user['marble_projection'] = state
+    return previous
+
+
+def switch_marble_projection(user: dict, activity_id: int, operator: str,
+                             source: str = 'gm', now: int | None = None) -> dict:
+    """GM 在已配置期次间切换投影, 不改动任何一期的进度或天赋数据."""
+    if type(activity_id) is not int or activity_id not in _catalog():
+        raise ValueError('轨道弹珠投影期次无效')
+    if not isinstance(operator, str) or not operator.strip():
+        raise ValueError('轨道弹珠投影操作人无效')
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError('轨道弹珠投影来源无效')
+    previous = _record_projection(user, activity_id, source.strip(), operator.strip(), now)
+    if previous == activity_id or not user['marble_projection']['audit']:
+        return {'from_activity_id': previous or None, 'to_activity_id': activity_id,
+                'changed': previous != activity_id}
+    return {**user['marble_projection']['audit'][-1], 'changed': True}
+
+
+def select_marble_activity(user: dict, activity_id: int, source: str = 'player',
+                           operator: str | None = None, now: int | None = None) -> int:
+    """记录玩家进入或操作某一期, 供入口路由和 GM 共用."""
+    if type(activity_id) is not int or activity_id not in _catalog():
+        raise ValueError('轨道弹珠投影期次无效')
+    return _record_projection(user, activity_id, source, operator, now)
+
+
+def current_marble_activity(user: dict, activities: list[dict], *, persist: bool = False) -> int | None:
+    """选最近进入且仍开放的期, 缺失或失效时默认父编号最大的开放期."""
+    opened = _opened(activities)
+    parents = [key for key, template in opened.items() if template == 279 and key in _catalog()]
+    if not parents:
+        return None
+    state = _projection(user)
+    activity = state['activity_id'] if state['activity_id'] in parents else max(parents)
+    if persist and state['activity_id'] != activity:
+        source = 'fallback' if state['activity_id'] in _catalog() else 'default'
+        _record_projection(user, activity, source)
+    return activity
+
+
 def marble_pushes(user: dict, activities: list[dict]) -> list[tuple]:
     """登录消息没有活动编号，按开放期下发该期天赋和各关最高分。"""
     opened = _opened(activities)
     parents = [key for key, template in opened.items() if template == 279 and key in _catalog()]
     if not parents:
         return []
-    activity = max(parents)
+    state = _projection(user)
+    activity = state['activity_id'] if state['activity_id'] in parents else max(parents)
+    if state['activity_id'] != activity:
+        _record_projection(user, activity, 'fallback' if state['activity_id'] in _catalog() else 'default')
     saved = user.get('marble', {}).get(str(activity), {})
     scores = saved.get('scores', {})
     missions = [{'id': stage, 'score': scores[str(stage)]} for stage in _catalog()[activity]['stages']
@@ -132,6 +207,7 @@ def marble_request(user: dict, command: int, request: dict) -> tuple[dict, list]
     season = _catalog().get(activity)
     if not season or opened.get(activity) != 279:
         raise ValueError('弹珠活动未开放')
+    _projection(user)
     archive = user.setdefault('marble', {})
     state = archive.get(str(activity), {})
     if command == 79002:
@@ -141,6 +217,7 @@ def marble_request(user: dict, command: int, request: dict) -> tuple[dict, list]
             if activity == 312791 and request['id'] == 4005:
                 from .resident_world import spring_world_pushes
                 pushes.extend(spring_world_pushes(user, 10109))
+        _record_projection(user, activity, 'player')
         return response, pushes
     talents = state.get('talents', [])
     available = state.get('value', 0)
@@ -163,4 +240,5 @@ def marble_request(user: dict, command: int, request: dict) -> tuple[dict, list]
     else:
         raise ValueError('弹珠活动指令无效')
     archive[str(activity)] = state
+    _record_projection(user, activity, 'player')
     return {'result': 0, 'value': value}, []

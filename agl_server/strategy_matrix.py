@@ -10,6 +10,7 @@ from .matrix_adventure import (
     adventure_initial, adventure_phase, adventure_shop, adventure_stock, confirm_adventure,
     finish_adventure, take_adventure_reward,
 )
+from .matrix_incident import apply_incident_option, incident_title, incident_titles
 from .matrix_shop import matrix_shop_items
 
 
@@ -18,7 +19,7 @@ def _catalog() -> dict:
     """按活动绑定层级, 事件和词缀, 记录商店事件与标准角色的实际归属."""
     rules = read_client_data("""(function()
         local activities=require('StrategyMatrixCfg')
-        local result={games={},nodes={},boards={},kinds={},standards={},floors={}}
+        local result={games={},nodes={},boards={},kinds={},events={},standards={},floors={}}
         local standards=require('HeroStandardSystemCfg')
         local tiers=require('StrategyMatrixTierTemplateCfg')
         local events=require('StrategyMatrixEventTemplateCfg')
@@ -67,6 +68,7 @@ def _catalog() -> dict:
                 if event.template_id==group then
                     table.insert(game.events,key)
                     result.kinds[tostring(key)]=event.event_type
+                    result.events[tostring(key)]={kind=event.event_type,template=event.template_id or 0}
                     local kind=event.event_type
                     byKind[kind]=byKind[kind] or {}
                     table.insert(byKind[kind],key)
@@ -85,6 +87,7 @@ def _catalog() -> dict:
                 else
                     choices={byKind[1][tier],byKind[2][tier],byKind[5][tier]}
                     if level==5 then table.insert(choices,byKind[11][tier]) end
+                    if nextID~=0 and level%3==2 and byKind[12] then table.insert(choices,byKind[12][1]) end
                 end
                 result.floors[tostring(key)]={level=level,board=firstMap[group]+tier-1,
                     next=nextID,choices=choices,stage=stage(group,tier,level,boss)}
@@ -103,7 +106,7 @@ def _catalog() -> dict:
         return result
     end)()""")
     rules['games'] = {game['id']: game for game in rules['games']}
-    for field in ('boards', 'nodes', 'standards', 'floors', 'kinds'):
+    for field in ('boards', 'nodes', 'standards', 'floors', 'kinds', 'events'):
         rules[field] = {int(key): value for key, value in rules[field].items()}
     rules['items'] = matrix_shop_items()
     return rules
@@ -207,7 +210,11 @@ def _valid_map(game: dict, progress: dict, playing: bool) -> bool:
         return False
     if phase['phase_id'] == 3:
         return not key and not params and all(rules['items'].get(k, {}).get('kind') in (1, 2) for k in items)
-    return phase['phase_id'] == 2 and current[0]['event_id'] == key and params == [floor['stage']]
+    if phase['phase_id'] != 2 or current[0]['event_id'] != key:
+        return False
+    if rules['kinds'].get(key) == 12:
+        return len(params) == 1 and params[0] in incident_titles('strategy', key)
+    return params == [floor['stage']]
 
 
 def _valid_progress(game: dict, progress: dict, playing: bool) -> bool:
@@ -320,9 +327,20 @@ def _advance(game: dict, progress: dict, params: list) -> None:
         args = [floor['stage']]
         if rules['kinds'][key] == 11:
             args = adventure_stock(progress, standards, game['group'], floor['level'])
+        elif rules['kinds'][key] == 12:
+            args = [incident_title('strategy', key)]
         progress['phase'] = adventure_phase(2, key, args)
     elif phase['phase_id'] == 3:
         take_adventure_reward(progress, standards, params)
+        advance_strategy_floor(progress, floor['next'])
+    elif rules['kinds'].get(phase['event']['event_id']) == 12:
+        event = phase['event']
+        title = event.get('params', [])
+        if len(title) != 1 or len(params) != 1:
+            raise ValueError('策略多维机遇选项无效')
+        apply_incident_option(progress, None, 'strategy', event['event_id'], title[0], params[0])
+        if not floor.get('next'):
+            raise ValueError('策略多维机遇没有后续层级')
         advance_strategy_floor(progress, floor['next'])
     elif rules['kinds'].get(phase['event']['event_id']) == 11:
         if adventure_shop(progress, standards, game['group'], floor['level'], params):

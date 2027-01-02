@@ -45,17 +45,29 @@ def _opened(activities: list[dict]) -> dict[int, tuple[int, int]]:
             if row['template'] == 160 and key in main.get('sub_activity_id_list', ())}
 
 
-def _record(user: dict, activity: int) -> tuple[int, int]:
-    """仅接受该关卡显式保存的通关状态和积分, 缺档按未通关展示."""
+def _record(user: dict, activity: int) -> tuple[int, int, int]:
+    """校验通关状态, 最高分和最早达成时间, 旧档缺少时间按 0 兼容."""
     saved = user.get('tower_game', {})
     row = saved.get(str(activity), {}) if isinstance(saved, dict) else None
     if not isinstance(row, dict):
         raise ValueError('塔防存档无效')
     cleared, points = row.get('clear_state', 0), row.get('activity_point', 0)
+    achieved = row.get('achieve_time', 0)
     if (type(cleared) is not int or cleared not in (0, 1) or type(points) is not int
-            or not 0 <= points <= 0xffffffff or points and not cleared):
-        raise ValueError('塔防积分或通关标记无效')
-    return cleared, points
+            or not 0 <= points <= 0xffffffff or points and not cleared
+            or type(achieved) is not int or not 0 <= achieved <= 2**63 - 1
+            or achieved and (not cleared or not points)):
+        raise ValueError('塔防积分, 通关标记或达成时间无效')
+    return cleared, points, achieved
+
+
+def _record_score(user: dict, activity: int, score: int, achieved: int) -> None:
+    """只在刷新最高分时记录达成时间, 同分保留更早时间并兼容旧档未知时间."""
+    _, best, _ = _record(user, activity)
+    if score <= best:
+        return
+    row = user.setdefault('tower_game', {}).setdefault(str(activity), {})
+    row.update(clear_state=1, activity_point=score, achieve_time=max(0, achieved))
 
 
 def _tower_page(user: dict, activity: int) -> tuple:
@@ -64,7 +76,7 @@ def _tower_page(user: dict, activity: int) -> tuple:
     history, _ = point_reward_history(state.get('point_rewards') if isinstance(state, dict) else None)
     claimed, tiers = set(history), point_reward_index()
     try:
-        cleared, points = _record(user, activity)
+        cleared, points, _ = _record(user, activity)
     except ValueError:
         cleared, points = 0, 0
     rewards = [{'point_id': key, 'point_reward_state': 2 if key in claimed else int(points >= tiers[key]['need'])}
@@ -103,9 +115,7 @@ def settle_tower_game_battle(user: dict, battle: dict, won: bool, info: dict) ->
     if not score:
         raise ValueError('塔防战报缺少有效剩余血量')
     activity = snapshot['activity']
-    _, best = _record(user, activity)
-    row = user.setdefault('tower_game', {}).setdefault(str(activity), {})
-    row.update(clear_state=1, activity_point=max(best, score))
+    _record_score(user, activity, score, int(time.time()))
     return [_tower_page(user, activity), (61079, {'point': score})]
 
 
@@ -119,7 +129,7 @@ def tower_game_request(user: dict, command: int, request: dict) -> tuple[dict, l
     game = tower_game_catalog().get(activity)
     if not game or key not in game['tiers'] or activity not in _opened(build_available_activities()):
         raise ValueError('塔防活动未开放或档位归属无效')
-    cleared, points = _record(user, activity)
+    cleared, points, _ = _record(user, activity)
     state = user.setdefault('resident', {})
     if not isinstance(state, dict) or not cleared or points < tier['need']:
         raise ValueError('塔防积分不足或存档无效')

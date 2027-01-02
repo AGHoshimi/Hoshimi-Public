@@ -18,7 +18,7 @@ def _catalog() -> dict:
         local function add(cfg,template)
             for _,id in ipairs(cfg.all) do
                 local row=cfg[id]
-                local game={id=id,template=template,coin=row.coin_id[1],regions={},clues={},answer={},initial={}}
+                local game={id=id,template=template,coin=row.coin_id[1],regions={},groups={},clues={},answer={},initial={}}
                 local groups={}
                 if template==214 then
                     game.fragment=row.fragment_id[1]
@@ -28,6 +28,7 @@ def _catalog() -> dict:
                 else
                     game.final=row.final_reward
                     for _,group in ipairs(row.area_type_list) do
+                        game.groups[#game.groups+1]=group[1]
                         for _,key in ipairs(group[2]) do groups[key]=group[1] end
                     end
                 end
@@ -76,26 +77,41 @@ def _opened(activities: list[dict]) -> dict:
 
 
 def _state(user: dict, game: dict) -> dict:
-    """恢复完整格子数组，拒绝重复碎片、跨组移动和无效领取记录。"""
+    """恢复配置布局和顺序开放状态, 拒绝重复碎片, 跨组移动和无效领取记录."""
     archive = user.get('jigsaw', {})
-    saved = archive.get(str(game['id']), {}) if isinstance(archive, dict) else None
+    if not isinstance(archive, dict):
+        raise ValueError('拼图存档无效')
+    key = str(game['id'])
+    exists = key in archive
+    saved = archive.get(key, {}) if exists else {}
     if not isinstance(saved, dict):
         raise ValueError('拼图存档无效')
-    board = saved.get('board', game['initial'])
+    progressive = saved.get('progressive', 0) if exists else 1
+    if type(progressive) is not int or progressive not in (0, 1):
+        raise ValueError('拼图开放状态无效')
+    if 'board' in saved:
+        board = saved['board']
+    elif progressive:
+        board = [0] * len(game['answer'])
+        _open_next_groups(game, board)
+    else:
+        board = game['initial']
     if not isinstance(board, list) or len(board) != len(game['answer']):
         raise ValueError('拼图格数无效')
+    if progressive:
+        _validate_progressive(game, board)
     seen = set()
     for index, piece in enumerate(board):
         if type(piece) is not int:
             raise ValueError('拼图编号无效')
-        if not piece and game['template'] == 214:
+        if not piece and (game['template'] == 214 or progressive and game['template'] == 226):
             continue
         if piece not in game['positions'] or piece in seen:
             raise ValueError('拼图碎片错误或重复')
         seen.add(piece)
         if game['slots'][index][0]['group'] != game['slots'][game['positions'][piece]][0]['group']:
             raise ValueError('拼图碎片分组错误')
-    state = dict(saved, board=list(board))
+    state = dict(saved, board=list(board), progressive=progressive)
     awards = set(game['regions'])
     if game['template'] == 226:
         awards.add(0)
@@ -132,6 +148,40 @@ def _solved(game: dict, board: list, region: dict) -> bool:
     return all(board[index] == game['answer'][index] for index in region['indices'])
 
 
+def _group_indices(game: dict, group: int) -> list[int]:
+    """返回该分组在旋转棋盘中的全部位置."""
+    return [index for index, slot in game['slots'].items() if slot[0]['group'] == group]
+
+
+def _group_solved(game: dict, board: list, group: int) -> bool:
+    """分组内每个旋转区都逐格正确时才视为完成."""
+    return all(_solved(game, board, region) for region in game['regions'].values()
+               if region['group'] == group)
+
+
+def _open_next_groups(game: dict, board: list) -> None:
+    """按配置分组顺序开放布局, 只在更早分组全部完成后填入下一组碎片."""
+    unlocked = True
+    for group in game['groups']:
+        indices = _group_indices(game, group)
+        if unlocked:
+            for index in indices:
+                if not board[index]:
+                    board[index] = game['initial'][index]
+        unlocked = unlocked and _group_solved(game, board, group)
+
+
+def _validate_progressive(game: dict, board: list) -> None:
+    """已开放分组须完整, 后续分组须全空, 防止存档跳过分组开放顺序."""
+    unlocked = True
+    for group in game['groups']:
+        indices = _group_indices(game, group)
+        occupied = [bool(board[index]) for index in indices]
+        if unlocked and not all(occupied) or not unlocked and any(occupied):
+            raise ValueError('拼图分组开放状态无效')
+        unlocked = unlocked and _group_solved(game, board, group)
+
+
 def _move(game: dict, board: list, move: dict) -> None:
     """普通拼图交换未就位格，旋转拼图只允许首格转动或同组相同局部位置对调。"""
     piece, target = move['puzzle_id'], move['target_position'] - 1
@@ -155,10 +205,12 @@ def _move(game: dict, board: list, move: dict) -> None:
             pieces = [board[index] for index in indices]
             for index, value in enumerate(pieces):
                 board[indices[(index + position) % len(indices)]] = value
+            _open_next_groups(game, board)
             return
         if offset != position:
             raise ValueError('拼图交换位置不符')
     board[source], board[target] = board[target], board[source]
+    _open_next_groups(game, board)
 
 
 def _clue_ready(game: dict, state: dict, key: int) -> bool:

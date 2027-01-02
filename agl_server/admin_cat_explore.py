@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from functools import lru_cache
+import random
 import time
 
 from .battle_rewards import grant_rewards, inventory_pushes, spend_items
@@ -18,8 +19,8 @@ def explore_catalog() -> dict:
     """读取当前客户端的等级、地区、弥弥与技能配置。"""
     return read_client_data('''(function()
         local r={}
-        for _,name in ipairs({'ExploreLevelCfg','ExploreAreaCfg','ExploreMeowCfg',
-                'ExploreMeowSkillCfg','ExploreMeowInbornCfg'}) do
+        for _,name in ipairs({'ExploreLevelCfg','ExploreAreaCfg','ExploreEventCfg','ExploreMeowCfg',
+                'ExploreMeowSkillCfg','ExploreMeowInbornCfg','ExploringEventCfg'}) do
             local c=require(name); local rows={}
             for _,id in ipairs(c.all) do rows[#rows+1]=c[id] end
             r[name]=rows
@@ -65,6 +66,7 @@ def explore_data(user: dict) -> dict:
             'daily_time', 'weekly_reward_state', 'weekly_scene_open', 'total_explore_c')}
     for row in data['explore_queue']:
         row.pop('settled_skill_level', None)
+        row.pop('income_event_id', None)
     return data
 
 
@@ -79,6 +81,34 @@ def _config(name: str, identifier: int) -> dict:
 def _costs(rows) -> list[dict]:
     """把客户端的成对物品配置转换为统一扣费格式。"""
     return [{'id': item, 'num': amount} for item, amount in rows]
+
+
+def _roll_income_event(area: dict) -> int:
+    """按地区概率至多抽取一次收益事件, 候选池内等概率选择."""
+    probability = area.get('event_probability', 0)
+    if type(probability) is not int or not 0 <= probability <= 100:
+        raise ValueError('观测站事件概率配置无效')
+    if probability == 0 or random.randrange(100) >= probability:
+        return 0
+    candidates = area.get('event', [])
+    if not candidates:
+        raise ValueError('观测站事件候选池为空')
+    for key in candidates:
+        event = _config('ExploreEventCfg', key)
+        effect = event.get('effect', [])
+        if (not isinstance(effect, list) or len(effect) != 2 or type(effect[0]) is not int
+                or effect[0] not in (1, 2) or type(effect[1]) is not int or not 0 <= effect[1] <= 0xffffffff):
+            raise ValueError('观测站事件效果配置无效')
+    return random.choice(candidates)
+
+
+def _event_bonus(event_id: int, item: int) -> int:
+    """收益事件以百分比加算到对应探索代币或探索经验."""
+    if not event_id:
+        return 0
+    event = _config('ExploreEventCfg', event_id)
+    kind, percent = event['effect']
+    return percent if (kind == 1 and item == 56) or (kind == 2 and item == 53) else 0
 
 
 def _upgrade_mimir(user: dict, state: dict, request: dict) -> int:
@@ -144,7 +174,8 @@ def explore_request(user: dict, command: int, request: dict) -> tuple[dict, list
             raise ValueError('地区、弥弥或派遣队列已被占用')
         now = int(time.time())
         queue.append({'area_id': area['id'], 'mimir_id': cat, 'start_time': now,
-                      'stop_time': now + hours * 3600, 'target_explore_hour': hours, 'explore_event': []})
+                      'stop_time': now + hours * 3600, 'target_explore_hour': hours, 'explore_event': [],
+                      'income_event_id': _roll_income_event(area)})
         # 「派遣管理喵探索」只按成功进入派遣队列计数，领取奖励不重复推进。
         update_task_progress(user, 9)
     elif command == 67006:
@@ -158,6 +189,11 @@ def explore_request(user: dict, command: int, request: dict) -> tuple[dict, list
         skill = _config('ExploreMeowSkillCfg', cat['skill'])
         owned = next(row for row in state['mimir'] if row['mimir_id'] == cat['id'])
         hours = dispatched['target_explore_hour']
+        event_id = dispatched.get('income_event_id')
+        if event_id is None:
+            event_id = _roll_income_event(area)
+        if type(event_id) is not int or event_id and event_id not in area['event']:
+            raise ValueError('观测站收益事件无效')
         base_rate = inborn[1] if area['id'] == inborn[0] else 0
         skill_type = skill['skill_type']
         applies = skill_type == 5 or skill_type in (1, 2) and hours <= 8 or skill_type in (3, 4) and hours > 8
@@ -171,14 +207,16 @@ def explore_request(user: dict, command: int, request: dict) -> tuple[dict, list
         for item, amount in area['reward']:
             extra = bonus if (item == 53 and skill_type in (2, 4, 5)
                               or item != 53 and skill_type in (1, 3, 5)) else 0
-            rewards.append({'id': item, 'num': amount * hours * (100 + base_rate + extra) // 100})
+            income = _event_bonus(event_id, item)
+            rewards.append({'id': item, 'num': amount * hours * (100 + base_rate + extra + income) // 100})
+        rewards.extend(_process_event_rewards(dispatched.get('explore_event', [])))
         grant_rewards(user, rewards)
         state['total_explore_c'] += sum(row['num'] for row in rewards if row['id'] == 56)
         if not state['daily_time'] and not state['weekly_reward_state']:
             state['weekly_time'] += 1
         state['daily_time'] = 1
         queue.remove(dispatched)
-        response.update(event_id=0, reward_list=rewards)
+        response.update(event_id=event_id, reward_list=rewards)
     elif command == 67008:
         day = business_day(int(time.time()))
         weekday = (day + 3) % 7
@@ -196,3 +234,25 @@ def explore_request(user: dict, command: int, request: dict) -> tuple[dict, list
     pushes = inventory_pushes(user)
     pushes.append((67001, explore_data(user)))
     return response, pushes
+
+
+def _process_event_rewards(events) -> list[dict]:
+    """按旧派遣已保存的过程事件补发奖励, 不生成新的随机事件。"""
+    if not isinstance(events, list):
+        raise ValueError('观测站过程事件列表无效')
+    catalog = {row['id']: row for row in explore_catalog()['ExploringEventCfg']}
+    rewards = []
+    for event in events:
+        if not isinstance(event, dict):
+            raise ValueError('观测站过程事件无效')
+        for key in ('time', 'address_id', 'content_id'):
+            value = event.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFFFFFF:
+                raise ValueError('观测站过程事件字段无效')
+        if event['address_id'] not in catalog or event['content_id'] not in catalog:
+            raise ValueError('观测站过程事件配置无效')
+        content = catalog[event['content_id']]
+        if content['event_type'] != 3:
+            continue
+        rewards.extend({'id': item, 'num': amount} for item, amount in content['reward'])
+    return rewards

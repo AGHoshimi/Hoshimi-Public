@@ -9,6 +9,9 @@ from .gameplay_protocol import read_client_data
 from .resident_catalog import resident_rows
 from .server_clock import business_day
 
+_ARENA_BLOCKS = ((212551, 7), (242551, 14), (302551, 14), (3825501, 21))
+_ARENA_CYCLE_DAYS = sum(days for _, days in _ARENA_BLOCKS)
+
 
 @lru_cache(maxsize=1)
 def attribute_arena_catalog() -> dict:
@@ -29,27 +32,42 @@ def _uint(value) -> bool:
     return type(value) is int and 0 <= value <= 0xffffffff
 
 
+def _arena_cycle(now: int) -> tuple[int, int, int]:
+    """按项目周一锚点依次运行 7/14/14/21 天档位, 每业务日推进一轮."""
+    from .activity_periods import DEFAULT_ANCHOR
+
+    day = max(0, (now - DEFAULT_ANCHOR) // 86400)
+    position = day % _ARENA_CYCLE_DAYS
+    offset = 0
+    for activity, days in _ARENA_BLOCKS:
+        if position < offset + days:
+            return activity, position - offset + 1, day
+        offset += days
+    raise ValueError('属性擂台周期无效')
+
+
 def _arena_page(user: dict, schedule: dict) -> dict | None:
-    """有固定起止时间时按业务日投影当前轮, 否则只接受已存轮次, 查询不写盘."""
+    """按本地业务日周期投影当前轮, 查询不写盘, 旧周期状态隔离."""
     activity = schedule['activity_id']
+    current_activity, number, day = _arena_cycle(int(time.time()))
+    if activity != current_activity:
+        return None
     saved = user.get('attribute_arena', {})
     if not isinstance(saved, dict):
         return None
     state = saved.get(str(activity), {})
-    if not isinstance(state, dict) or not _uint(state.get('revision', 0)):
+    games = attribute_arena_catalog().get((activity, number))
+    if not games:
         return None
-    if schedule.get('start_time', 0) > 0 and 'stop_time' in schedule:
-        number = business_day(int(time.time())) - business_day(schedule['start_time']) + 1
-        games = attribute_arena_catalog().get((activity, number))
-        previous = state.get('rounds', 0)
-        if not games or not _uint(previous) or previous > number or state and not previous:
-            return None
-        if previous < number:
-            rows = [dict(id=key, index=index, score=0, team_list=[]) for index, key in enumerate(games, 1)]
-            return dict(activity_id=activity, rounds=number, arena_list=rows)
-    if not isinstance(state, dict) or not _uint(state.get('rounds')):
+    if not isinstance(state, dict):
+        state = {}
+    active_state = state.get('cycle_day') == day and state.get('rounds') == number
+    if not active_state:
+        rows = [dict(id=key, index=index, score=0, team_list=[]) for index, key in enumerate(games, 1)]
+        return dict(activity_id=activity, rounds=number, arena_list=rows)
+    if not _uint(state.get('revision', 0)):
         return None
-    expected = attribute_arena_catalog().get((activity, state['rounds']))
+    expected = attribute_arena_catalog().get((activity, number))
     rows = state.get('arena_list')
     if not expected or not isinstance(rows, list) or len(rows) != len(expected):
         return None
@@ -74,9 +92,9 @@ def _arena_page(user: dict, schedule: dict) -> dict | None:
 
 
 def _open(row: dict, now: int) -> bool:
-    """仅处理排期内的属性擂台主活动."""
-    return (row['template'] == 255 and row.get('state', 1) == 1
-            and row.get('start_time', 0) <= now < row.get('stop_time', now + 1))
+    """仅投影本地周期选中的属性擂台主活动."""
+    activity, _, _ = _arena_cycle(now)
+    return row['template'] == 255 and row.get('state', 1) == 1 and row['activity_id'] == activity
 
 
 def attribute_arena_pushes(user: dict, activities: list[dict]) -> list[tuple]:
@@ -105,7 +123,10 @@ def _arena_entry(user: dict, common: dict) -> tuple:
     if key not in rules:
         raise ValueError('擂台不属于当前轮次')
     saved = user.get('attribute_arena', {}).get(str(activity), {})
-    revision = saved.get('revision', 0) if saved.get('rounds') == page['rounds'] else 0
+    if not isinstance(saved, dict):
+        saved = {}
+    _, _, day = _arena_cycle(int(time.time()))
+    revision = saved.get('revision', 0) if saved.get('cycle_day') == day and saved.get('rounds') == page['rounds'] else 0
     return page, rules, revision
 
 
@@ -136,7 +157,9 @@ def settle_attribute_arena(user: dict, battle: dict, won: bool, info: dict) -> l
     common = battle['common']
     page, rules, revision = _arena_entry(user, common)
     key = common['dest']
-    if (battle.get('arena_round') != page['rounds'] or battle.get('arena_revision') != revision
+    _, _, started_day = _arena_cycle(battle.get('started', 0))
+    _, _, current_day = _arena_cycle(int(time.time()))
+    if (started_day != current_day or battle.get('arena_round') != page['rounds'] or battle.get('arena_revision') != revision
             or battle['config']['id'] != rules[key]['stage_id']):
         raise ValueError('擂台轮次、关卡或重置版本已变化')
     if not won:
@@ -147,8 +170,11 @@ def settle_attribute_arena(user: dict, battle: dict, won: bool, info: dict) -> l
     row = next(row for row in page['arena_list'] if row['id'] == key)
     row.update(score=score, team_list=[dict(hero_id=member.selected, hero_type=member.kind) for member in team])
     root = user.setdefault('attribute_arena', {})
-    saved = root.setdefault(str(page['activity_id']), {})
-    saved.update(rounds=page['rounds'], arena_list=page['arena_list'], revision=revision)
+    saved = root.get(str(page['activity_id']))
+    if not isinstance(saved, dict):
+        saved = root[str(page['activity_id'])] = {}
+    _, _, day = _arena_cycle(int(time.time()))
+    saved.update(cycle_day=day, rounds=page['rounds'], arena_list=page['arena_list'], revision=revision)
     return [(72301, page)]
 
 

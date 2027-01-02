@@ -1,6 +1,7 @@
 """旧版多维变量的终端, 信标, 积分奖励和已存对局. 不复用新版进度."""
 
 from functools import lru_cache
+from datetime import datetime, timedelta, timezone
 import time
 
 from .battle_rewards import grant_rewards, inventory_pushes, spend_items
@@ -9,6 +10,31 @@ from .gameplay_protocol import read_client_data
 from .matrix_records import apply_matrix_report, valid_matrix_record, validate_matrix_team
 from .matrix_shop import equip_matrix_item, equip_matrix_purchase, matrix_shop_items
 from .matrix_adventure import adventure_phase
+from .matrix_incident import apply_incident_option
+
+
+_POINT_REWARD_TIERS = (
+    (1, 0, ((28, 10), (34, 750))),
+    (2, 0, ((28, 10), (34, 750))),
+    (3, 0, ((28, 10), (34, 750))),
+    (4, 0, ((28, 10), (34, 750))),
+    (5, 0, ((28, 10), (34, 750), (1, 50))),
+    (6, 0, ((28, 10), (34, 750))),
+    (7, 0, ((28, 10), (34, 750))),
+    (8, 0, ((28, 10), (34, 750))),
+    (9, 0, ((28, 10), (34, 750))),
+    (10, 0, ((28, 10), (34, 750), (1, 50))),
+    (11, 0, ((28, 5), (34, 750))),
+    (12, 0, ((28, 5), (34, 750))),
+    (13, 0, ((28, 5), (34, 750))),
+    (14, 0, ((28, 5), (34, 750), (1, 100))),
+    (15, 0, ((34, 2000),)),
+    (16, 0, ((34, 2000),)),
+    (17, 0, ((34, 2000),)),
+    (18, 11, ((34, 2000),)),
+    (19, 21, ((34, 2000),)),
+    (20, 31, ((34, 2000),)),
+)
 
 
 @lru_cache(maxsize=1)
@@ -42,13 +68,51 @@ end)()""")
     return {key: {row['id']: row for row in group} for key, group in rows.items()}
 
 
+def _default_rewards() -> list:
+    """按公开图鉴的 20 档表生成新账号积分奖励, 积分门槛仍读客户端配置."""
+    ranks = _catalog()['ranks']
+    if any(rank not in ranks for rank, _, _ in _POINT_REWARD_TIERS) or len(ranks) != len(_POINT_REWARD_TIERS):
+        raise ValueError('旧版多维积分奖励档位与客户端配置不一致')
+    return [dict(rank=rank, need_level=need_level, is_got_reward=0,
+                 item_list=[dict(item_id=item_id, item_num=count) for item_id, count in items])
+            for rank, need_level, items in _POINT_REWARD_TIERS]
+
+
+def _monthly_period(now: int) -> tuple[int, int]:
+    """计算北京时间每月 1 日 05:00 开始的积分奖励期次及下次刷新时间."""
+    from .server_clock import refresh_hour
+
+    local = datetime.fromtimestamp(now, timezone(timedelta(hours=8))) - timedelta(hours=refresh_hour())
+    start = local.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=refresh_hour())
+    end = start.replace(year=start.year + int(start.month == 12), month=start.month % 12 + 1)
+    return int(start.timestamp()), int(end.timestamp())
+
+
 def _rewards(state: dict, now: int) -> list:
-    """仅恢复有效期内的服务端奖励清单, 任何异常均停用整批, 不推测奖励."""
-    start, stop = state.get('start_time'), state.get('stop_time')
-    if type(start) is not int or type(stop) is not int or not 0 <= start <= now < stop:
+    """按自然月滚动积分奖励, 跨期重置领取状态并保留旧期审计记录."""
+    has_start, has_stop = 'start_time' in state, 'stop_time' in state
+    if has_start or has_stop:
+        start, stop = state.get('start_time'), state.get('stop_time')
+        if (not has_start or not has_stop or type(start) is not int or type(stop) is not int
+                or not 0 <= start <= now < stop):
+            return []
+    period_start, _ = _monthly_period(now)
+    rows = state.get('point_reward_list')
+    previous = state.get('reward_period_start')
+    if previous is not None and type(previous) is not int:
         return []
-    rows = state.get('point_reward_list', [])
-    if not isinstance(rows, list):
+    if 'reward_history' in state and not isinstance(state['reward_history'], list):
+        return []
+    if type(previous) is int and previous != period_start:
+        history = state.setdefault('reward_history', [])
+        if rows:
+            history.append(dict(period_start=previous, point_reward_list=rows))
+        rows = None
+    if rows is None or rows == []:
+        rows = _default_rewards()
+        state['point_reward_list'] = rows
+    state['reward_period_start'] = period_start
+    if not isinstance(rows, list) or not rows:
         return []
     seen = set()
     for r in rows:
@@ -151,8 +215,17 @@ def _run_ids() -> dict:
         attributes('MatrixBeaconCfg',result.beacons)
         return result
     end)()""")
-    return {name: ({int(key): value for key, value in ids.items()} if isinstance(ids, dict) else
-                   ids if name in ('equips', 'refresh', 'ready') else set(ids)) for name, ids in groups.items()}
+    result = {name: ({int(key): value for key, value in ids.items()} if isinstance(ids, dict) else
+                     ids if name in ('equips', 'refresh', 'ready') else set(ids))
+              for name, ids in groups.items()}
+    incidents = sorted(key for key, kind in result['kinds'].items()
+                       if kind == 12 and result['targets'].get(key))
+    if incidents:
+        for floor in result['floors'].values():
+            # 本地规则在每区第 2/5/8 层加入首个可用复杂机遇.
+            if floor.get('next') and floor['level'] % 3 == 2:
+                floor['choices'].append(incidents[0])
+    return result
 
 
 @lru_cache(maxsize=1)
@@ -236,6 +309,10 @@ def _run_pages(state: dict) -> list:
                 or phase['phase_id'] == 2 and phase.get('event', {}).get('event_id') not in ids['events']
                 or phase['phase_id'] == 3 and (not rewards or any(key not in ids['items'] for key in rewards))):
             return []
+        if phase['phase_id'] == 2 and ids['kinds'].get(event.get('event_id')) == 12:
+            title = event.get('params')
+            if not title or len(title) != 1 or title[0] not in ids['targets'].get(event['event_id'], []):
+                return []
         return [page]
     result = state.get('end_info')
     if (not valid_matrix_record('p48_pb', 'matrix_game_end_net_rec', result)
@@ -274,17 +351,20 @@ def _saved_state(user: dict) -> dict | None:
 
 
 def legacy_matrix_pushes(user: dict) -> list:
-    """按选人页需要先发试用模板和两档难度, 再恢复终端和当前局面."""
-    from .shop_transactions import period_end
-
+    """按选人页下发试用模板和两档难度, 再恢复月期奖励, 终端和当前局面."""
     state = _saved_state(user)
+    before = ((state.get('reward_period_start'), bool(state.get('point_reward_list')))
+              if isinstance(state, dict) else None)
     pages = _run_pages(state) if isinstance(state, dict) else []
     if not pages:
         return []
     now = int(time.time())
-    stop = state.get('stop_time')
-    if type(stop) is not int or not now < stop < 1 << 32:
-        stop = period_end(3, now)
+    if isinstance(state, dict):
+        _rewards(state, now)
+    after = (state.get('reward_period_start'), bool(state.get('point_reward_list'))) if isinstance(state, dict) else None
+    if isinstance(state, dict) and after != before:
+        user['matrix_legacy'] = state
+    stop = _monthly_period(now)[1]
     ready = [dict(hero_standard_id=key, skin_id=skin) for key, skin in _run_ids()['ready']]
     difficulties = [dict(difficulty=level, price_template_id=level) for level in (1, 2)]
     system = dict(ready_hero_list=ready, difficulty_list=difficulties, next_refresh_timestamp=stop)
@@ -641,6 +721,23 @@ def legacy_matrix_request(user: dict, command: int, req: dict) -> tuple:
             return {'result': 0}, pages, []
         attributes = _attributes(progress)
         if progress['phase']['phase_id'] == 2:
+            event = progress['phase'].get('event', {})
+            if _run_ids()['kinds'].get(event.get('event_id')) == 12:
+                title, params = event.get('params', []), req.get('params', [])
+                if len(title) != 1 or not isinstance(params, list) or len(params) != 1:
+                    raise ValueError('旧版多维机遇选项无效')
+                before = build_currency_balances(user).get(26, 0)
+                apply_incident_option(progress, user, 'legacy', event['event_id'], title[0], params[0])
+                after = build_currency_balances(user).get(26, 0)
+                tier = _run_ids()['floors'][progress['tier_id']]['next']
+                if not tier:
+                    raise ValueError('旧版多维机遇没有后续层级')
+                _enter_floor(progress, tier)
+                pages = _run_pages(state)
+                if not pages:
+                    raise ValueError('旧版多维机遇进度无效')
+                pushes = inventory_pushes(user) if before != after else []
+                return {'result': 0}, pages, pushes
             after = _shop_request(user, progress, req.get('params', []), attributes)
             return {'result': 0}, pages, after
         _select_event(progress, req.get('params', []))

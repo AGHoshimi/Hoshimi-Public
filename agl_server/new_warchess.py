@@ -57,6 +57,7 @@ def _catalog() -> dict:
     local skills=require('NewWarChessDiceSkillCfg')
     local inputs=require('NewWarChessDiceEventCfg')
     local dice=require('NewWarChessDiceCfg')
+    local chancePages=require('NewWarChessChanceCfg')
     local function diceSlots(diceType)
         local slots={}
         for _,key in ipairs(inputs[diceType].dice_configuration) do
@@ -208,6 +209,27 @@ def _catalog() -> dict:
         for _,choice in ipairs(options) do table.insert(page,choice) end
         table.insert(pages,page)
     end
+    -- 地图会直接引用任意 chance 根页, 并把后续跳转落到配置中的子页.
+    -- 保留上面的定制的战斗/站点页面, 其余配置页统一生成默认选项.
+    local knownPages={}
+    for _,page in ipairs(pages) do knownPages[page[2]]=true end
+    local chanceIDs={}
+    for _,id in ipairs(chancePages.all) do table.insert(chanceIDs,id) end
+    table.sort(chanceIDs)
+    for _,id in ipairs(chanceIDs) do
+        if not knownPages[id] then
+            local options={}
+            for _,choice in ipairs(choices.all) do
+                if math.floor(choice/10)==id then table.insert(options,choice) end
+            end
+            table.sort(options)
+            if #options==0 then options={2} end
+            local page={math.floor(id/100)*100,id}
+            for _,choice in ipairs(options) do table.insert(page,choice) end
+            table.insert(pages,page)
+            knownPages[id]=true
+        end
+    end
     local seen={}
     for _,page in ipairs(pages) do
         local options={}
@@ -222,7 +244,21 @@ def _catalog() -> dict:
                 local battle=jump[1]==4 and {stage=jump[2],win=jump[3],lose=jump[4],
                     affixes=#jump[5]>0 and jump[5] or nil} or nil
                 local route=battle and {unpack(jump,1,4)} or jump
-                table.insert(result.trade,{id=id,slots=slots,jump=route,battle=battle,pool=item.new_warchess_event,
+                local cases=nil
+                if jump[1]==6 then
+                    route={jump[1],jump[2]}
+                    cases={}
+                    for _,case in ipairs(jump[3]) do
+                        table.insert(cases,{value=case[1],page=case[2]})
+                    end
+                elseif jump[1]==8 then
+                    route={jump[1],jump[2],jump[3]}
+                    cases={}
+                    for _,case in ipairs(jump[4]) do
+                        table.insert(cases,{low=case[1][1],high=case[1][2],page=case[2]})
+                    end
+                end
+                table.insert(result.trade,{id=id,slots=slots,jump=route,cases=cases,battle=battle,pool=item.new_warchess_event,
                     pair=item.dice_type>0 and inputs[item.dice_type].dice_limit_type==1,
                     total=item.dice_type>0 and inputs[item.dice_type].dice_limit_output or 0,
                     commands=flatCommands(pool)})
@@ -231,7 +267,12 @@ def _catalog() -> dict:
         end
         local mask=0
         local station=stations[page[1]] or false
-        if not station and not battleRoots[page[1]] and #options==4 then mask=pools[options[1]].params[1][3] end
+        if not station and not battleRoots[page[1]] and #options==4 then
+            local choice=choices[options[1]]
+            local pool=choice and pools[choice.new_warchess_event]
+            local first=pool and pool.params[1]
+            if first and first[1]==10026 and first[2]==14 then mask=first[3] end
+        end
         local task=0
         if not station and page[1]==page[2] and page[1]>=30300 then
             local close=choices[page[1]*10+21] or choices[page[1]*10+31]
@@ -272,8 +313,8 @@ def _catalog() -> dict:
         end
     end
     for _,id in ipairs({12,402,403,404,405,406,407,408,409,410,1101,1102,1103,1104,1105,1106,1111,
-                         1001,1002,1003,1004,1005,1007,1008,1009,
-                         1010,1011,1012,1013,1014,1015,1016,1017,1018,1019,1020,1021,1024,2,6,7,8,11}) do
+                         1001,1002,1003,1004,1005,1006,1007,1008,1009,
+                         1010,1011,1012,1013,1014,1015,1016,1017,1018,1019,1020,1021,1022,1023,1024,1025,2,6,7,8,11,2433}) do
         if pools[id] then
             table.insert(result.events,{id=id,pool=id,commands=flatCommands(pools[id])})
         end
@@ -415,10 +456,12 @@ def _object_at(row, board, point):
     for change in _objects(row):
         if change['pos'] != point:
             continue
-        if change['tag'] == -1:
+        index = _change_index(change, 'object')
+        if index == -1:
             return {}
-        index = change.get('extension', 0)
-        if type(index) is not int or not 1 <= index <= len(board[3]):
+        if index == 0:
+            return cell
+        if not 1 <= index <= len(board[3]):
             raise ValueError('物件扩展序号无效')
         return board[3][index - 1]
     return cell
@@ -577,23 +620,100 @@ def _add_hero(row, hero_id):
         row.setdefault('skill', []).append(dict(id=effect, times=0))
 
 
-def _replace_cell(row, board, point, index, field):
+def _change_index(change, field):
+    """兼容旧档的 extension 字段, 新档直接以扩展表序号作为 tag."""
+    if field == 'object' and change.get('tag') == -1:
+        return -1
+    index = change.get('extension', change.get('tag'))
+    if type(index) is not int or (field == 'floor' and index < 0) or (field == 'object' and index < -1):
+        raise ValueError('战棋替换序号无效')
+    return index
+
+
+def _floor_rotation(row, board, point):
+    """读取当前地块已持久化的朝向角, 未变更时沿用地图基础值."""
+    for change in row.get('floor', []):
+        if change['pos'] == point:
+            return change.get('rotation', 0)
+    return _floor_at(row, board, point).get('rotationY', 0)
+
+
+def _replace_cell(row, board, point, index, field, inherit=False):
     """按地图扩展序号替换地块或物件, 同坐标仅保存最后一次变更."""
     _, cells, floors, things = board
     source = floors if field == 'floor' else things
     if (point['x'], point['z']) not in cells or not 0 <= index <= len(source):
         raise ValueError('战棋替换位置或模板无效')
+    rotation = _floor_rotation(row, board, point) if inherit and field == 'floor' else 0
     if index == 0:
-        change = dict(pos=point, tag=-1, rotation=0)
+        change = dict(pos=point, tag=0 if field == 'floor' else -1, rotation=0)
+        if field == 'floor':
+            change['state'] = 0
     else:
         template = source[index - 1]
         if field == 'floor':
-            change = dict(pos=point, tag=template['typeID'], state=template['status'],
-                          rotation=template['rotationY'], extension=index)
+            change = dict(pos=point, tag=index, state=template['status'],
+                          rotation=rotation if inherit else template['rotationY'])
         else:
-            change = dict(pos=point, tag=template['objectTypeID'], rotation=template['objectRotationY'],
-                          extension=index)
+            change = dict(pos=point, tag=index, rotation=template['objectRotationY'])
     row[field] = [entry for entry in row.get(field, []) if entry['pos'] != point] + [change]
+
+
+def _rotate_floor(row, board, point, delta):
+    """按六向步数旋转当前地块, 并保存可跨重登恢复的朝向."""
+    if (point['x'], point['z']) not in board[1]:
+        raise ValueError('战棋旋转位置无效')
+    rotation = (_floor_rotation(row, board, point) + delta * 60) % 360
+    changes = row.setdefault('floor', [])
+    for change in changes:
+        if change['pos'] == point:
+            change['rotation'] = rotation
+            return
+    changes.append(dict(pos=point, tag=0, state=0, rotation=rotation))
+
+
+def _apply_area_rules(row, board, point, radius, rules):
+    """按客户端扫描顺序快照匹配格, 再在命中格上执行嵌套事件."""
+    if point is None or not isinstance(radius, int) or radius < 0 or not isinstance(rules, list):
+        raise ValueError('战棋区域事件配置无效')
+    matches = []
+    for dx in range(-radius, radius + 1):
+        for dz in range(max(-radius, dx - radius), min(radius, dx + radius) + 1):
+            cell = dict(x=point['x'] + dx, z=point['z'] + dz)
+            if (cell['x'], cell['z']) not in board[1]:
+                continue
+            tile_type = _floor_at(row, board, cell).get('typeID')
+            for rule in rules:
+                if not isinstance(rule, list) or len(rule) != 2 or not isinstance(rule[1], list):
+                    raise ValueError('战棋区域事件规则无效')
+                if tile_type == rule[0]:
+                    matches.append((cell, rule[1]))
+                    break
+    for cell, commands in matches:
+        for command in commands:
+            if not isinstance(command, list) or not command or command[0] not in (10004, 10029, 10041, 10046, 10052):
+                raise ValueError('战棋区域事件命令无效')
+            _apply_event(row, board, command, cell)
+
+
+def _check_area_rules(row, board, rules):
+    """检查玩家当前地块类型, 返回客户端修复角色高度或重定位所需的坐标."""
+    if not isinstance(rules, list):
+        raise ValueError('战棋区域检查规则无效')
+    point = dict(x=row['x'], z=row['z'])
+    tile_type = _floor_at(row, board, point).get('typeID')
+    matched = None
+    for rule in rules:
+        if not isinstance(rule, list) or len(rule) != 2 or not isinstance(rule[0], list) or not isinstance(rule[1], list):
+            raise ValueError('战棋区域检查规则无效')
+        if tile_type in rule[0]:
+            matched = rule[1]
+    if matched is None:
+        return []
+    for command in matched:
+        if not isinstance(command, list) or not command or command[0] not in (10041, 10055):
+            raise ValueError('战棋区域检查命令无效')
+    return [1, tile_type, row['x'], row['z']]
 
 
 def _reveal(row, board, center, radius, points):
@@ -648,7 +768,63 @@ def _puzzle_move(row, board, point):
     return pushes
 
 
-def _apply_event(row, board, args, point):
+_DIRECTION_STEPS = ((1, 0), (0, -1), (-1, -1), (-1, 0), (0, 1), (1, 1))
+
+
+def _move_direction(origin, target):
+    """按六向邻格坐标返回客户端使用的 0-5 方向. 非相邻时返回 None."""
+    delta = (target['x'] - origin['x'], target['z'] - origin['z'])
+    try:
+        return _DIRECTION_STEPS.index(delta)
+    except ValueError:
+        return None
+
+
+def _forced_step(row, board, direction, motion):
+    """沿指定方向强制前进一格, 逐格触发地格事件并阻止死循环."""
+    if type(direction) is not int or not 0 <= direction < 6:
+        raise ValueError('战棋机关方向无效')
+    old = dict(x=row['x'], z=row['z'])
+    dx, dz = _DIRECTION_STEPS[direction]
+    target = dict(x=old['x'] + dx, z=old['z'] + dz)
+    cfg = _catalog()
+    if (target['x'], target['z']) not in board[1]:
+        return []
+    depth = motion.get('depth', 0) if motion else 0
+    visited = set(motion.get('visited', set())) if motion else set()
+    visited.add((old['x'], old['z']))
+    if depth >= len(board[1]) or (target['x'], target['z']) in visited:
+        return []
+    tile = _floor_at(row, board, target)
+    thing = _object_at(row, board, target)
+    if (tile.get('typeID') not in cfg['floors']
+            or thing.get('objectTypeID') and thing['objectTypeID'] not in cfg['objects']):
+        return []
+    origin = _floor_at(row, board, old)
+    row.update(x=target['x'], z=target['z'])
+    next_motion = dict(direction=direction, depth=depth + 1,
+                       visited=visited | {(target['x'], target['z'])})
+    pushes = []
+    triggers = [
+        (2, old, origin.get('exitParamList'), _object_at(row, board, old).get('objectExitParamList')),
+        (3, target, tile.get('enterParamList'), _object_at(row, board, target).get('objectEnterParamList')),
+    ]
+    for timing, pos, floor_pools, object_pools in triggers:
+        for pool in floor_pools or []:
+            rule = cfg['events'].get(pool)
+            if not rule:
+                raise ValueError('尚未支持该战棋地块事件')
+            pushes.extend(_events(row, board, rule, timing, [pos['x'], pos['z']], pos, next_motion))
+        for pool in object_pools or []:
+            rule = cfg['events'].get(pool)
+            if not rule:
+                raise ValueError('尚未支持该战棋地块事件')
+            pushes.extend(_events(row, board, rule, timing + 6, [pos['x'], pos['z']], pos, next_motion))
+    pushes.extend(_puzzle_move(row, board, target))
+    return pushes
+
+
+def _apply_event(row, board, args, point, motion=None):
     """应用开场、任务与机遇的持久效果, 剧情、镜头和动画交由客户端执行."""
     op = args[0]
     if op == 10006:
@@ -678,6 +854,12 @@ def _apply_event(row, board, args, point):
         center = dict(x=args[1], z=args[2])
         points = [dict(x=x, z=z) for x, z in board[1] if _distance(center, dict(x=x, z=z)) <= args[3]]
         _reveal(row, board, center, args[3], points)
+    elif op == 10022:
+        if point is None:
+            raise ValueError('战棋局部迷雾缺少执行格')
+        points = [dict(x=x, z=z) for x, z in board[1]
+                  if _distance(point, dict(x=x, z=z)) <= args[1]]
+        _reveal(row, board, point, args[1], points)
     elif op == 10020:
         if (args[1], args[2]) not in board[1]:
             raise ValueError('战棋传送位置无效')
@@ -710,6 +892,60 @@ def _apply_event(row, board, args, point):
         row['x'], row['z'] = point['x'] + args[1], point['z'] + args[2]
         if (row['x'], row['z']) not in board[1]:
             raise ValueError('站点传送坐标无效')
+    elif op == 10023:
+        if point is None:
+            raise ValueError('战棋传送带缺少执行格')
+        rotation = _floor_rotation(row, board, point)
+        if type(rotation) is not int or rotation % 60:
+            raise ValueError('战棋传送带方向无效')
+        direction = rotation // 60 % 6
+        if len(args) != 2 or args[1] not in (0, 1):
+            raise ValueError('战棋传送带参数无效')
+        if args[1]:
+            direction = (direction + 3) % 6
+        return [1], _forced_step(row, board, direction, motion)
+    elif op == 10024:
+        if len(args) != 2 or type(args[1]) is not int or args[1] <= 0:
+            raise ValueError('战棋跳跃距离无效')
+        direction = motion.get('direction') if motion else None
+        if direction is None and point is not None:
+            direction = _floor_rotation(row, board, point) // 60 % 6
+        if direction is None:
+            raise ValueError('战棋跳跃缺少方向')
+        pushes = []
+        current = dict(motion or {'direction': direction, 'depth': 0, 'visited': set()})
+        current['direction'] = direction
+        for _ in range(args[1]):
+            before = (row['x'], row['z'])
+            pushes.extend(_forced_step(row, board, direction, current))
+            if (row['x'], row['z']) == before:
+                break
+            current['depth'] = current.get('depth', 0) + 1
+            current['visited'] = set(current.get('visited', set())) | {(row['x'], row['z'])}
+        return [1], pushes
+    elif op == 10044:
+        direction = motion.get('direction') if motion else None
+        if len(args) > 1 and type(args[1]) is int and 0 <= args[1] < 6:
+            direction = args[1]
+        if direction is None:
+            raise ValueError('战棋冰面缺少方向')
+        return [1, direction], _forced_step(row, board, direction, motion)
+    elif op == 10045:
+        _apply_area_rules(row, board, point, args[1], args[2])
+    elif op == 10046:
+        if point is None:
+            raise ValueError('战棋旋转缺少执行格')
+        _rotate_floor(row, board, point, args[1])
+    elif op == 10047:
+        _rotate_floor(row, board, dict(x=args[1], z=args[2]), args[3])
+    elif op == 10048:
+        return _check_area_rules(row, board, args[1])
+    elif op == 10052:
+        if point is None:
+            raise ValueError('战棋继承替换缺少执行格')
+        _replace_cell(row, board, point, args[1], 'floor', inherit=True)
+    elif op == 10053:
+        _replace_cell(row, board, dict(x=args[1], z=args[2]), args[3], 'floor', inherit=True)
     elif op == 10054:
         _start_puzzle(row, board, args[1])
     elif op == 10032:
@@ -735,25 +971,63 @@ def _apply_event(row, board, args, point):
         return rolls
     elif op == 10033:
         row['dice'] = [max(1, min(6, die + args[1])) for die in row['dice']]
-    elif op not in (10017, 10023, 10027, 10029, 10030, 10041, 10042, 10044, 10050):
+    elif op not in (10017, 10027, 10029, 10030, 10041, 10042, 10050, 10055):
         raise ValueError('战棋事件配置无效')
     return []
 
 
-def _events(row, board, rule, timing, params, point=None):
+def _event_values(args):
+    """将一条事件配置编码为 80059 的 value_net_rec 参数列表."""
+    if not isinstance(args, list) or not args:
+        raise ValueError('战棋事件配置无效')
+    op = args[0]
+    if op == 10015:
+        return [dict(type=1, integer=10015), dict(type=2, array=args[1:])]
+    if op == 10045:
+        if len(args) != 3 or not isinstance(args[2], list):
+            raise ValueError('战棋区域事件配置无效')
+        groups = []
+        for rule in args[2]:
+            if not isinstance(rule, list) or len(rule) != 2 or not isinstance(rule[1], list):
+                raise ValueError('战棋区域事件规则无效')
+            groups.append(dict(integer=rule[0],
+                               two_array=[dict(array=command) for command in rule[1]]))
+        return [dict(type=1, integer=10045), dict(type=1, integer=args[1]),
+                dict(type=4, array3=groups)]
+    if op == 10048:
+        if len(args) != 2 or not isinstance(args[1], list):
+            raise ValueError('战棋区域检查配置无效')
+        groups = []
+        for rule in args[1]:
+            if not isinstance(rule, list) or len(rule) != 2 or not isinstance(rule[0], list) or not isinstance(rule[1], list):
+                raise ValueError('战棋区域检查规则无效')
+            groups.append(dict(list=rule[0],
+                               two_array=[dict(array=command) for command in rule[1]]))
+        return [dict(type=1, integer=10048), dict(type=5, array4=groups)]
+    return [dict(type=1, integer=value) for value in args]
+
+
+def _events(row, board, rule, timing, params, point=None, motion=None):
     """按配置顺序执行事件, 事件包之后仅在百分比变化时推送探索进度."""
     if not rule['pool']:
         return []
     previous = row['explore']
     events = []
     for args in rule['commands']:
-        output = _apply_event(row, board, args, point)
-        values = [dict(type=1, integer=value) for value in args]
-        if args[0] == 10015:
-            values = [values[0], dict(type=2, array=args[1:])]
-        events.append(dict(event_pool=values, params=output))
+        result = _apply_event(row, board, args, point, motion)
+        if isinstance(result, tuple):
+            output, nested = result
+        else:
+            output, nested = result, []
+        events.append(dict(event_pool=_event_values(args), params=output))
+        # 机关逐格推进产生的事件包必须排在当前事件之后, 保持客户端执行顺序.
+        if nested:
+            events[-1]['pending'] = nested
     pool = dict(type=timing, param=params, event_pool_id=rule['pool'], event_list=events)
     pushes = [(80059, dict(event_pool=pool))]
+    for event in events:
+        for push in event.pop('pending', []):
+            pushes.append(push)
     if timing not in (2, 3, 8, 9) and row['explore'] != previous:
         pushes.append((80057, dict(exchange_point=row['explore'])))
     return pushes
@@ -796,6 +1070,30 @@ def _dice_event(args, selected):
     return [opcode, attr, amount] if opcode == 10026 else [opcode, amount]
 
 
+def _trade_next(row, rule, selected):
+    """按骰子多重集或当前属性选择下一 chance 页, 未命中时使用配置回退页."""
+    jump = rule['jump']
+    kind = jump[0]
+    if kind == 1:
+        return jump[1]
+    if kind == 5:
+        return jump[3] if row.get('choice_value', 0) >= jump[2] else jump[4]
+    if kind == 6:
+        values = sorted(selected)
+        for case in rule.get('cases') or []:
+            if sorted(case['value']) == values:
+                return case['page']
+        return jump[1]
+    if kind == 8:
+        attr = jump[1]
+        value = row.get('choice_value', 0) if attr == 13 else _attribute(row, attr)
+        for case in rule.get('cases') or []:
+            if case['low'] <= value <= case['high']:
+                return case['page']
+        return jump[2]
+    return None
+
+
 def _trade(row, board, command, request):
     """从实际物件确定机遇, 验证骰子并保存后续页面或待战状态."""
     if command == 80102:
@@ -805,16 +1103,14 @@ def _trade(row, board, command, request):
         _consume_dice(row, [], [])
         if request['is_far']:
             return _teleport(row, board, point)
-        targets = _targets(row, board, point)
-        if len(targets) == 1 and (targets[0] in _catalog()['puzzles'] or targets[0] in (409, 410)):
-            if _distance(row, point) != 1:
-                raise ValueError('战棋物件不相邻')
-            event = _catalog()['events'][targets[0]]
-            return _events(row, board, event, 10, [point['x'], point['z']], point)
-        if targets in ([1020], [1021]):
+        object_clicks = _object_at(row, board, point).get('objectClickParamList', [])
+        targets = object_clicks or _floor_at(row, board, point).get('clickParamList', [])
+        if len(targets) == 1 and targets[0] in _catalog()['events']:
             if _distance(row, point) > 1:
-                raise ValueError('升降台超出操作范围')
-            return _events(row, board, _catalog()['events'][targets[0]], 4, [point['x'], point['z']], point)
+                raise ValueError('战棋交互目标不在相邻范围')
+            timing = 10 if object_clicks else 4
+            return _events(row, board, _catalog()['events'][targets[0]], timing,
+                           [point['x'], point['z']], point)
         if len(targets) != 1 or targets[0] not in _catalog()['pages']:
             raise ValueError('机遇未开放')
         root = targets[0]
@@ -859,10 +1155,9 @@ def _trade(row, board, command, request):
         commands = [_dice_event(args, selected) if args[0] == 10031 else args for args in rule['commands']]
         rule = dict(rule, commands=commands)
     pushes = _events(row, board, rule, 5, [choice], point)
-    jump = rule['jump']
-    if jump[0] in (1, 5):
-        row['trade']['chance_id'] = (jump[1] if jump[0] == 1 else
-            jump[3] if row.get('choice_value', 0) >= jump[2] else jump[4])
+    next_page = _trade_next(row, rule, selected)
+    if next_page is not None:
+        row['trade']['chance_id'] = next_page
         page = _trade_page(row, board)
         page.pop('pos')
         pushes.append((80051, page))
@@ -878,14 +1173,16 @@ def _map_page(row: dict, board: tuple) -> dict:
     attrs.update({1: row['move'], 10: row['explore'] * 10 + row.get('explore_remainder', 0),
                   11: row.get('entered', 1), 12: row['complete'], 14: row.get('chance_mark', 0),
                   15: row.get('task_mark', 0), 13: row.get('choice_value', 0)})
-    objects = [dict(pos=o['pos'], tag=o['tag'], rotation=o.get('rotation', 0)) for o in _objects(row)]
+    objects = [dict(pos=o['pos'], tag=_change_index(o, 'object'), rotation=o.get('rotation', 0))
+               for o in _objects(row)]
     return dict(pos=dict(x=row['x'], z=row['z']), direction=0, fog=row['fog'], dice=row['dice'],
                 global_event=row.get('global_event', []),
                 task=list(_tasks(row).values()), hero=list(_entries(row, 'hero').values()),
                 buff=list(_entries(row, 'buff').values()),
                 skill=[dict(id=key, times=entry['times']) for key, entry in _skills(row).items()],
                 choose_list=_trade_page(row, board), object=objects,
-                floor=[dict(pos=f['pos'], tag=f['tag'], state=f['state'], rotation=f['rotation']) for f in row['floor']],
+                floor=[dict(pos=f['pos'], tag=_change_index(f, 'floor'), state=f.get('state', 0),
+                            rotation=f.get('rotation', 0)) for f in row['floor']],
                 attribute=[dict(id=i, value=v) for i, v in attrs.items()])
 
 
@@ -900,10 +1197,10 @@ def _floor_at(row, board, point):
     tile = board[1].get((point['x'], point['z']), {})
     for change in row['floor']:
         if change['pos'] == point:
-            index = change.get('extension', 0)
-            if not index:
-                return dict(typeID=change['tag'])
-            if type(index) is not int or not 1 <= index <= len(board[2]):
+            index = _change_index(change, 'floor')
+            if index == 0:
+                return tile
+            if not 1 <= index <= len(board[2]):
                 raise ValueError('地块扩展序号无效')
             return board[2][index - 1]
     return tile
@@ -936,6 +1233,8 @@ def _move(row: dict, point: dict, board: tuple) -> list:
     pushes = []
     previous = row['explore']
     row.update(x=point['x'], z=point['z'], move=row['move'] - cost)
+    direction = _move_direction(old, point)
+    motion = dict(direction=direction, depth=0, visited={(old['x'], old['z']), (point['x'], point['z'])})
     triggers = [(2, old, origin.get('exitParamList')), (8, old, _object_at(row, board, old).get('objectExitParamList')),
                 (3, point, tile.get('enterParamList')), (9, point, thing.get('objectEnterParamList'))]
     for timing, pos, pools in triggers:
@@ -943,7 +1242,8 @@ def _move(row: dict, point: dict, board: tuple) -> list:
             rule = cfg['events'].get(pool)
             if not rule:
                 raise ValueError('尚未支持该战棋地块事件')
-            pushes.extend(_events(row, board, rule, timing, [pos['x'], pos['z']], pos))
+            context = motion if timing in (3, 9) else None
+            pushes.extend(_events(row, board, rule, timing, [pos['x'], pos['z']], pos, context))
     pushes.extend(_puzzle_move(row, board, point))
     steps, gain = cfg['rate']
     count, row['spent'] = divmod(row['spent'] + cost, steps)

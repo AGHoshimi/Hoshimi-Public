@@ -10,6 +10,7 @@ from .matrix_adventure import (
     adventure_initial, adventure_phase, adventure_shop, adventure_stock, confirm_adventure,
     finish_adventure, take_adventure_reward,
 )
+from .matrix_incident import apply_incident_option
 from .matrix_shop import matrix_shop_items
 
 
@@ -99,6 +100,13 @@ def _catalog() -> dict:
         child['heroes'] = {int(key): hero for key, hero in child['heroes'].items()}
     for field in ('events', 'floors', 'multiples', 'freeOptions'):
         rules[field] = {int(key): row for key, row in rules[field].items()}
+    incidents = sorted(key for key, row in rules['events'].items()
+                       if row['kind'] == 12 and row.get('incident'))
+    if incidents:
+        for floor in rules['floors'].values():
+            # 本地规则在每区第 2/5/8 层加入首个可用复杂机遇, 不替换战斗选项.
+            if floor.get('next') and floor['level'] % 3 == 2:
+                floor['choices'].append(incidents[0])
     return rules
 
 
@@ -317,7 +325,8 @@ def _advance(child: dict, progress: dict, params: list) -> None:
         if adventure_shop(progress, child['heroes'], 0, floor['level'], params):
             enter_activity_floor(progress, floor['next'])
         return
-    if kind == 12 and len(params) == 1 and rules['freeOptions'].get(params[0]) == event['params'][0]:
+    if kind == 12 and len(params) == 1:
+        apply_incident_option(progress, None, 'activity', current, event['params'][0], params[0])
         enter_activity_floor(progress, floor['next'])
         return
     raise ValueError('活动多维操作无效')

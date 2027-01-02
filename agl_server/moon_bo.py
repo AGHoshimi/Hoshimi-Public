@@ -69,16 +69,17 @@ def _outcomes() -> dict:
     return rows
 
 
-def _roll(eligible: list[int], guaranteed: bool) -> tuple[list[int], int]:
+def _roll(eligible: list[int], guaranteed: bool, rng=None) -> tuple[list[int], int]:
     """正常掷六骰，保底时仅从仍有奖品的骰面组合中均匀选择。"""
+    rng = secrets.SystemRandom() if rng is None else rng
     if guaranteed and eligible:
         rows = _outcomes()
-        index = secrets.randbelow(sum(len(rows[level]) for level in eligible))
+        index = rng.randrange(sum(len(rows[level]) for level in eligible))
         for level in eligible:
             if index < len(rows[level]):
                 return _dice(rows[level][index]), level
             index -= len(rows[level])
-    dice = _dice(secrets.randbelow(6**6))
+    dice = _dice(rng.randrange(6**6))
     return dice, _level(dice)
 
 
@@ -106,7 +107,7 @@ def _restore(user: dict, activity: int, now: int) -> tuple[dict, dict]:
         if type(pos) is not int or remaining.get(pos // 100, {}).pop(pos % 100, None) is None:
             raise ValueError('博礼奖位无效或已领取')
     if state['day'] != day:
-        state = {**state, 'day': day, 'today': 0}
+        state = {**state, 'day': day, 'today': 0, 'misses': 0}
     return state, remaining
 
 
@@ -125,7 +126,7 @@ def moon_bo_pushes(user: dict, activities: list[dict]) -> list[tuple]:
     return result
 
 
-def moon_bo_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
+def moon_bo_request(user: dict, command: int, request: dict, rng=None) -> tuple[dict, list]:
     """逐档计算每日活跃度次数，按骰面发放未领取奖品或补偿。"""
     activity = request['activity_id']
     now = int(time.time())
@@ -137,9 +138,11 @@ def moon_bo_request(user: dict, command: int, request: dict) -> tuple[dict, list
     if type(points) is not int or state['today'] >= sum(points >= need for need in cfg['points']):
         raise ValueError('博礼次数已用尽')
     eligible = [level for level, items in remaining.items() if items]
-    dice, level = _roll(eligible, state['misses'] >= cfg['pity'])
+    rng = secrets.SystemRandom() if rng is None else rng
+    dice, level = _roll(eligible, state['misses'] >= cfg['pity'], rng)
     if remaining.get(level):
-        pos = secrets.choice(list(remaining[level]))
+        positions = sorted(remaining[level])
+        pos = positions[rng.randrange(len(positions))]
         key, num = remaining[level][pos]
         state['drawn'].append(level * 100 + pos)
         state['misses'] = 0

@@ -183,18 +183,18 @@ def _increase(row: dict, key: str, amount: int) -> int:
 
 
 def finish_adventure(state: dict, *, activity: bool, cleared: bool) -> dict:
-    """通关和放弃都展示本局战绩, 只有通关才累计积分和次数, 缺失历史时保留最快纪录."""
+    """通关和放弃都展示本局战绩, 通关时分别累计活动积分或策略总分."""
     matrix = state if activity else state['matrix']
     best = state if activity else matrix['best_performance']
     seconds = _increase(state, 'run_seconds', 0)
-    score = _increase(state, 'run_score', 0) if activity else 0
+    score = _increase(state, 'run_score', 0)
     count = _increase(best, 'success_times', int(cleared))
     previous = best.get('min_clear_time', 0)
     if type(previous) is not int or not 0 <= previous < 1 << 32:
         raise ValueError('多维最短用时无效')
     if cleared:
         if score:
-            _increase(state, 'point', score)
+            _increase(state, 'point' if activity else 'score', score)
         if state.get('run_history_incomplete') is not True:
             best['min_clear_time'] = min(previous, seconds) if previous else seconds
     end = dict(activity_id=state['activity_id'], item_list=[], clear_time=seconds, point=score, success_times=count)
