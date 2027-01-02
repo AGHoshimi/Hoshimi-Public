@@ -114,11 +114,13 @@ STAGE_CONFIGS = {
     30: 'BattleActivityPtStageCfg',
     49: 'BattleActivityPtStageV2NormalCfg',
     50: 'BattleActivityPtStageV2ChallengeCfg',
+    51: 'BattleActivityPtStageV2HardCfg',
     26: 'BattleLimitedCalculationStageCfg',
     38: 'BattleQuickTrainingCfg',
     81: 'BattleDodgeBarrageCfg',
     25: 'BattleArtifactCfg',
     71: 'BattleSwimsuitCfg',
+    77: 'BattleActivityWaterGunnerCfg',
 }
 
 
@@ -167,7 +169,7 @@ def stage_config(stage_type: int, stage_id: int) -> dict:
     if stage_type == 26:
         from .historical_challenges import historical_challenge_stage_id
         stage_id = historical_challenge_stage_id(stage_id)
-    if stage_type in (30, 49, 50):
+    if stage_type in (30, 49, 50, 51):
         from .historical_pt import historical_pt_stage_id
         stage_id = historical_pt_stage_id(stage_type, stage_id)
     if stage_type in (602, 87, 84, 70):
@@ -329,6 +331,9 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
         if common['type'] == 71:
             from .swimsuit_battle import prepare_swimsuit_battle
             prepare_swimsuit_battle(user, common)
+        if common['type'] == 77:
+            from .summer_water import prepare_summer_water_battle
+            summer_water = prepare_summer_water_battle(user, common)
         if common['type'] in (26, 38):
             from .historical_challenges import prepare_historical_challenge
             challenge_entry = prepare_historical_challenge(user, common)
@@ -343,7 +348,7 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
             cfg = stage_config(common['type'], actual_dest)
     if not cfg:
         raise ValueError('关卡不存在或尚未实现对应玩法')
-    if common['type'] in (30, 49, 50):
+    if common['type'] in (30, 49, 50, 51):
         from .historical_pt import historical_pt_config
         cfg = historical_pt_config(user, common, cfg)
     if common['type'] == 59:
@@ -541,6 +546,8 @@ def start_battle(user: dict, request: dict, max_times: int = 5) -> tuple[dict, d
         battle['push_snowball'] = snowball
     if common['type'] == 66:
         battle.update(sp_day=sp_day, sp_slot=sp_slot)
+    if common['type'] == 77:
+        battle['summer_water'] = summer_water
     player = {'player_id': user['uid'], 'player_battle_info': {
         'channel': 1, 'server': 1, 'hero_list': team, 'nick': user.get('nick', 'Developer'),
         'level': user.get('level', 80), 'icon': user.get('icon', 1084), 'frame': user.get('icon_frame', 2001)},
@@ -603,6 +610,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
         validate_reforge_battle(user, battle)
     if battle['common']['type'] == 57:
         from .solo_heart_demon import check_solo_heart_battle
+        from .server_clock import business_day
+        if max(0, business_day(int(time.time())) - 4) // 14 != max(0, business_day(battle.get('started', 0)) - 4) // 14:
+            raise ValueError('单人心象梦魇周期已刷新')
         solo_difficulty = check_solo_heart_battle(user, battle['common'], battle['config']['id'])
     if battle['common']['type'] == 79:
         from .kali import check_kali_battle
@@ -673,7 +683,7 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
         difficulty = str(battle['final_difficulty'])
         if battle.get('final_reset', 0) != user.get('mythic_final_resets', {}).get(difficulty, 0):
             raise ValueError('终末黑区队伍已重置，请重新开战')
-    if battle['common']['type'] in (30, 49, 50):
+    if battle['common']['type'] in (30, 49, 50, 51):
         from .historical_pt import validate_historical_pt
         validate_historical_pt(user, battle)
     if battle['common']['type'] in (26, 38):
@@ -688,7 +698,15 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
     if battle['common']['type'] == 71:
         from .swimsuit_battle import validate_swimsuit_battle
         validate_swimsuit_battle(user, battle)
+    if battle['common']['type'] == 77:
+        from .summer_water import validate_summer_water_battle
+        validate_summer_water_battle(user, battle)
     if battle['settlement'] is not None:
+        if battle['common']['type'] == 51 and battle['settlement'].get('battle_result', {}).get('result') == 1:
+            from .historical_pt import historical_pt_replay_hard_score
+            score = historical_pt_replay_hard_score(user, battle)
+            if before is not None:
+                before.append((64111, {'score': score}))
         if battle['common']['type'] == 81 and before is not None:
             from .dodge_barrage import dodge_barrage_pushes
             from .activity_data import build_available_activities
@@ -902,6 +920,12 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
                                                 | {row['hero_id'] for row in common['hero_list'] if row['hero_id']})
                 battle['boss_score'] = score
         progress['clear_times'] += times
+        if common['type'] == 51:
+            from .historical_pt import complete_historical_pt_hard
+            score = complete_historical_pt_hard(user, battle, progress)
+            battle['hard_score'] = score
+            if before is not None:
+                before.append((64111, {'score': score}))
         if common['type'] == 18 and info.get('5') == 0:
             progress['hurt_state'] = 1
         if common['type'] == 22:
@@ -982,6 +1006,8 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
             and (common['type'] != 68 or progress['clear_times'] == 1)
             and (common['type'] != 80 or area_first and progress['clear_times'] == 1)):
         drop_id = battle['config'].get('drop_lib_id', 0)
+        if common['type'] == 77:
+            drop_id = battle['summer_water']['drop']
         drop_times = times
         if common['type'] == 601 and progress_dest in progress_catalog()['standalone_subplots']:
             drop_ids = battle['config'].get('drop_lib_id_list') or []
@@ -997,6 +1023,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
             if common['type'] == 71:
                 from .swimsuit_battle import limit_swimsuit_rewards
                 run = limit_swimsuit_rewards(user, battle, run)
+            if common['type'] == 77:
+                from .summer_water import limit_summer_water_rewards
+                run = limit_summer_water_rewards(user, battle, run)
             drop_runs.append(run)
     gains = [gain for run in drop_runs for gain in run] + resident_rewards
     if gains:
@@ -1006,6 +1035,9 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
             drop_runs[0].extend(resident_rewards)
         else:
             drop_runs = [list(resident_rewards)]
+    if common['type'] == 77 and win and before is not None:
+        from .summer_water import summer_water_result_pushes
+        before.extend(summer_water_result_pushes(user, battle))
     if common['type'] == 52:
         from .polyhedron_game import settle_polyhedron
         settle_polyhedron(user, battle)
@@ -1038,4 +1070,7 @@ def settle_battle(user: dict, battle: dict, battle_id: int, before: list | None 
     if common['type'] == 71 and win:
         from .swimsuit_battle import complete_swimsuit_tasks
         complete_swimsuit_tasks(user, battle)
+    if common['type'] == 77 and win:
+        from .summer_water import complete_summer_water_tasks
+        complete_summer_water_tasks(user, battle)
     return battle['settlement']

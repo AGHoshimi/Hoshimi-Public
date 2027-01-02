@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import time
 
 from .account_defaults import hero_initial_config
@@ -102,20 +103,55 @@ end)()'''.replace('ACTIVITY', str(activity)))
     return rules
 
 
+def _week_window(now: int) -> tuple[int, int]:
+    """按北京时间周一 05:00 计算本地远征周期及其结束时间."""
+    from .server_clock import refresh_hour
+
+    local = datetime.fromtimestamp(now, timezone(timedelta(hours=8))) - timedelta(hours=refresh_hour())
+    monday = local.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=local.weekday())
+    start = monday + timedelta(hours=refresh_hour())
+    return int(start.timestamp()), int((start + timedelta(days=7)).timestamp())
+
+
 def _window(activities: list, sp: bool, now: int) -> tuple:
-    """优先当前战斗期, 报名期和补报均按同一战斗期编号归档."""
+    """普通和 SP 远征按本地周开放, 同一周日切到新期并隔离进度."""
     rows = {a['activity_id']: a for a in activities}
-    for offset in (0, 10):
-        for aid in ((212291, 192291) if sp else (91551,)):
-            row = rows.get(aid - offset, {})
-            if row.get('state') == 1 and row.get('start_time', 0) <= now < row.get('stop_time', 2**32):
-                return aid, rows.get(aid, {}).get('start_time', 0), offset == 0
-    return 0, 0, False
+    if sp:
+        aid = next((key for key in (212291, 192291) if key in rows or key - 10 in rows), 212291)
+    else:
+        aid = 91551
+    start, end = _week_window(now)
+    return aid, start, start <= now < end
 
 
-def _read(guild: dict, aid: int, cycle: int) -> dict | None:
+def _progress_record(user: dict, create: bool = False) -> dict:
+    """按公会编号和建会批次把远征进度保存在账号顶层, 换会不会转移或丢弃旧进度."""
+    guild = user.get('local_guild')
+    if not isinstance(guild, dict):
+        raise ValueError('远征所属公会无效')
+    key = _club_key(guild)
+    progress = user.get('expedition_progress', {})
+    if not isinstance(progress, dict):
+        raise ValueError('远征账号存档无效')
+    record = progress.get(key)
+    if record is None:
+        record = dict(
+            expeditions=deepcopy(guild.get('expeditions', {})),
+            expedition_archives=deepcopy(guild.get('expedition_archives', [])),
+        )
+        if create:
+            progress = deepcopy(progress)
+            progress[key] = record
+            user['expedition_progress'] = progress
+    if (not isinstance(record, dict) or not isinstance(record.get('expeditions'), dict)
+            or not isinstance(record.get('expedition_archives'), list)):
+        raise ValueError('远征账号存档无效')
+    return record
+
+
+def _read(user: dict, aid: int, cycle: int) -> dict | None:
     """恢复本期报名, 无效或重复行拒绝续写, 防止覆盖已领记录."""
-    archive = guild.get('expeditions', {})
+    archive = _progress_record(user)['expeditions']
     if not isinstance(archive, dict):
         raise ValueError('远征存档无效')
     if str(aid) not in archive:
@@ -200,7 +236,7 @@ def _participants(user: dict, aid: int, cycle: int, group: str = ''):
         if not isinstance(guild, dict) or type(guild.get('owner_id')) is not int:
             continue
         try:
-            state = _read(guild, aid, cycle)
+            state = _read(member, aid, cycle)
         except (ValueError, TypeError, KeyError):
             continue
         if not state or not _guild(member):
@@ -298,7 +334,7 @@ def expedition_pushes(user: dict, activities: list) -> list:
         if not aid:
             continue
         try:
-            state = _read(guild, aid, cycle)
+            state = _read(user, aid, cycle)
             if state and running:
                 state = deepcopy(state)
                 if base == 36000:
@@ -361,6 +397,29 @@ def _guild_status(user: dict, state: dict, rules: dict, sp: bool, aid: int, cycl
     return rows
 
 
+def _reachable(state: dict, rules: dict, status: list, node: dict, sp: bool) -> bool:
+    """按客户端节点规则沿共享占领走到本人出生点, 已占领或已击破节点或节点."""
+    bases = set(state['spawns'] + state['dead'])
+    if sp:
+        bases.update(g['id'] for g in state['grids'] if g.get('is_occupied'))
+        traversable = bases
+    else:
+        bases.update(g['id'] for g in state['grids'] if g.get('occupied_timestamp'))
+        traversable = bases | {row['id'] for row in status if row.get('occupied_num')}
+    stack = list(node.get('adjacent', []))
+    seen = {node['id']}
+    while stack:
+        key = stack.pop()
+        if key in seen or key not in rules['nodes']:
+            continue
+        seen.add(key)
+        if key in bases:
+            return True
+        if key in traversable:
+            stack.extend(rules['nodes'][key].get('adjacent', []))
+    return False
+
+
 def _team(user: dict, state: dict, request: dict, limit: int, fatigue: int, now: int) -> None:
     """首次满体力, 撤下后重新加入从零恢复. 整批校验后保留未变更队员."""
     up, down = request.get('up_hero_id_list', []), request.get('down_hero_id_list', [])
@@ -373,11 +432,15 @@ def _team(user: dict, state: dict, request: dict, limit: int, fatigue: int, now:
     state.update(heroes=heroes, initialized=1)
 
 
-def _grid_action(state: dict, rules: dict, rank: dict, action: int, req: dict, sp: bool, now: int) -> int:
+def _grid_action(state: dict, rules: dict, rank: dict, action: int, req: dict, sp: bool, now: int,
+                 status: list) -> int:
     """普通节点仅锁定相邻目标, SP 猫只可派遣至已占领资源点."""
     key = req['id']
     node = rules['nodes'].get(key)
     if not node or node['kind'] not in (1, 2):
+        return 5
+    row = next((item for item in status if item['id'] == key), None)
+    if not row:
         return 5
     grids = state['grids']
     grid = next((g for g in grids if g['id'] == key), None)
@@ -386,7 +449,11 @@ def _grid_action(state: dict, rules: dict, rank: dict, action: int, req: dict, s
             return 5
         if action == 16:
             cat = req['cat_id']
-            if grid['dispatch_cat_id'] or cat not in rank['cats'] or any(g['dispatch_cat_id'] == cat for g in grids):
+            if grid['dispatch_cat_id']:
+                return 5
+            if row['dispatch_num'] >= 10:
+                return 300203
+            if cat not in rank['cats'] or any(g['dispatch_cat_id'] == cat for g in grids):
                 return 5
             grid.update(dispatch_cat_id=cat, dispatch_time=now)
         elif grid['dispatch_cat_id']:
@@ -395,12 +462,15 @@ def _grid_action(state: dict, rules: dict, rank: dict, action: int, req: dict, s
         else:
             return 5
     elif action == 16:
+        if grid and grid['occupied_timestamp']:
+            return 5
+        if row['occupied_num'] + row['processing_num'] >= 10:
+            return 300103
         occupied = [g['id'] for g in grids if g['occupied_timestamp']]
         if len(occupied) >= rank['domains']:
             return 300103
-        if (grid and grid['occupied_timestamp'] or any(g['processing_type'] and (g is not grid or g['processing_type'] != 3)
-                                                     for g in grids)
-                or not set(node.get('adjacent', [])) & set(state['spawns'] + occupied)):
+        if (any(g['processing_type'] and (g is not grid or g['processing_type'] != 3) for g in grids)
+                or not _reachable(state, rules, status, node, False)):
             return 5
         if not grid:
             grid = dict(id=key, occupied_timestamp=0, elite_health_rate=0)
@@ -449,20 +519,21 @@ def _battle_target(user: dict, common: dict, now: int) -> tuple:
     aid, cycle, running = _window(build_available_activities(), sp, now)
     if not running or common['activity_id'] != aid:
         raise ValueError('远征战斗期无效')
-    state = _read(user['local_guild'], aid, cycle)
+    state = _read(user, aid, cycle)
     if not state or not state['initialized'] or state['start'] > now:
         raise ValueError('远征尚未编队')
+    _progress_record(user, create=True)
+    state = _read(user, aid, cycle)
     if not sp:
         _expire_locks(state, now)
     rules, key = _rules(aid), common['dest']
-    _guild_status(user, state, rules, sp, aid, cycle, now)
+    status = _guild_status(user, state, rules, sp, aid, cycle, now)
     node = rules['nodes'].get(key)
     if (not node or not node['kind'] or not node['stage'] or key in state['dead'] or 'pending' in state
             or not any(rules['nodes'][i]['zone'] == node['zone'] for i in state['spawns'])):
         raise ValueError('远征节点不可挑战')
     occupied = {g['id'] for g in state['grids'] if g.get('is_occupied') or g.get('occupied_timestamp')}
-    adjacent = set(node.get('adjacent', []))
-    if key in occupied or adjacent.isdisjoint(occupied) and adjacent.isdisjoint(state['spawns'] + state['dead']):
+    if key in occupied or not _reachable(state, rules, status, node, sp):
         raise ValueError('远征节点已占领或不可达')
     if node['kind'] == 4 and any(n['zone'] == node['zone'] and n['kind'] == 3 and n['id'] not in state['dead']
                                  for n in rules['nodes'].values()):
@@ -654,7 +725,7 @@ def _member_records(user: dict, aid: int, cycle: int, node: int, rank: bool) -> 
     """同一期同一节点的公会战报按时间展示, 排行按成员累计并保留最高伤害阵容."""
     rows = []
     guild = user['local_guild']
-    group = _read(guild, aid, cycle).get('group', _club_key(guild))
+    group = _read(user, aid, cycle).get('group', _club_key(guild))
     for member, state, _, _ in _participants(user, aid, cycle, group):
         records = [r for r in state.get('records', []) if r['id'] == node]
         if records and rank:
@@ -688,7 +759,7 @@ def expedition_chat(user: dict, command: int, request: dict) -> tuple:
     guild = _guild(user)
     if not running or not guild or user['level'] < minimum:
         raise ValueError('远征频道未开放')
-    state = _read(guild, aid, cycle)
+    state = _read(user, aid, cycle)
     if not state:
         raise ValueError('未参加本期远征')
     group = state.get('group', _club_key(guild))
@@ -726,7 +797,8 @@ def expedition_request(user: dict, command: int, request: dict) -> tuple:
     if not aid or not running and action != 10:
         return dict(result=12000), [], []
     rules = _rules(aid)
-    state = _read(guild, aid, cycle)
+    state = _read(user, aid, cycle)
+    record = _progress_record(user, create=True) if state is not None or action == 10 else None
     if state and not sp:
         _expire_locks(state, now)
     extra = dict(activity_id=aid + 10) if sp else {}
@@ -735,11 +807,17 @@ def expedition_request(user: dict, command: int, request: dict) -> tuple:
         if user.get('level', 0) < rules['limit']:
             return dict(result=300102), [], []
         if not state:
+            old = record['expeditions'].get(str(aid))
+            if isinstance(old, dict) and old.get('cycle') != cycle:
+                if not any(row.get('activity_id') == aid and row.get('cycle') == old.get('cycle')
+                           for row in record['expedition_archives'] if isinstance(row, dict)):
+                    record['expedition_archives'].append(dict(
+                        activity_id=aid, cycle=old.get('cycle'), state=deepcopy(old)))
             start = cycle or now
             group = _assign_group(user, aid, cycle, running)
             state = dict(cycle=cycle, group=group, start=start, received=start, initialized=0, stay=rules['spawn'],
                          spawns=[rules['spawn']], dead=[], heroes=[], talents=[], grids=[], claimed=[], history=[], coins=0)
-            guild.setdefault('expeditions', {})[str(aid)] = state
+            record['expeditions'][str(aid)] = state
         before.append((base + 9, dict(is_sign=1, **extra)))
         if running:
             _guild_status(user, state, rules, sp, aid, cycle, now)
@@ -747,9 +825,11 @@ def expedition_request(user: dict, command: int, request: dict) -> tuple:
         return result, before, []
     if not state:
         return dict(result=300128), [], []
+    if sp and action == 30:
+        return dict(result=5), [], []
     if 'pending' in state and action in (16, 18, 22, 28, 30):
         return dict(result=1), [], []
-    if action in (12, 16, 22, 26, 28, 36):
+    if action in (12, 16, 18, 22, 26, 28, 30, 36):
         status = _guild_status(user, state, rules, sp, aid, cycle, now)
     level = _rating(state, rules)
     rank = rules['levels'][level - 1]
@@ -763,7 +843,7 @@ def expedition_request(user: dict, command: int, request: dict) -> tuple:
                 if grid['processing_type'] == 1:
                     grid.update(processing_type=0, processing_timestamp=0)
     elif action in (16, 18, 30):
-        code = _grid_action(state, rules, rank, action, request, sp, now)
+        code = _grid_action(state, rules, rank, action, request, sp, now, status)
         if code:
             return dict(result=code), [], []
     elif action in (20, 32):

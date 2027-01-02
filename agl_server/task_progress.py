@@ -4,7 +4,7 @@ import time
 
 from .battle_rewards import grant_rewards
 from .gameplay_protocol import read_client_data
-from .regression import active_regression, advance_regression_tasks, regression_catalog, regression_tasks
+from .regression import active_regression, advance_regression_tasks, regression_tasks
 from .server_clock import business_day
 from .new_server import NEW_SERVER, new_server_login, new_server_open
 from .spring_stamp import STAMP_ACTIVITY, stamp_task_open
@@ -157,10 +157,6 @@ def claim_tasks(user: dict, ids: list[int], task_type: int = 0) -> dict:
         _credit_guild_income(user, income, business_day(int(time.time())))
     for task_id in ids:
         user['tasks'][str(task_id)]['complete_flag'] = 1
-    if regression:
-        retrieve_id, count = regression_catalog()['retrieve']
-        if retrieve_id in ids:
-            regression['find_time'] = regression.get('find_time', 0) + count
     grant_rewards(user, personal)
     wreaths = sum(row['num'] for row in personal if row['id'] == 53101)
     if wreaths:

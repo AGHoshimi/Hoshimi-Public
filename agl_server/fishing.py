@@ -18,6 +18,7 @@ from .user_storage import get_user_manager
 _ACTIVITY = 71271
 _COIN = 54003
 _MAX = 0xffffffff
+_RARE_WEIGHTS = {1: 70, 2: 25, 3: 5}
 
 
 @lru_cache(maxsize=1)
@@ -31,8 +32,28 @@ def _rules() -> dict:
     end)()""")
     rules['fish'] = {row['id']: row for row in resident_rows('RareFishCfg')
                      if row['rare'] > 0 and row['price'] > 0 and len(row['size']) == 2}
+    rules['fish_by_rare'] = {
+        rare: tuple(sorted(fish_id for fish_id, row in rules['fish'].items() if row['rare'] == rare))
+        for rare in _RARE_WEIGHTS}
     rules['groups'] = {row['id']: row for row in resident_rows('ActivitySummerFishGroupCfg')}
     return rules
+
+
+def _draw_fish(rng=None) -> tuple[int, int]:
+    """按 1/2/3 级稀有类别 70:25:5 抽取鱼种, 类别内鱼种和长度均等概率."""
+    rules = _rules()
+    categories = [(rare, _RARE_WEIGHTS[rare], fish)
+                  for rare, fish in rules['fish_by_rare'].items() if fish]
+    if not categories:
+        raise ValueError('稀有鱼配置为空')
+    total_weight = sum(weight for _, weight, _ in categories)
+    roll = (rng or random).randrange(total_weight)
+    for _, weight, fish_ids in categories:
+        if roll < weight:
+            fish = (rng or random).choice(fish_ids)
+            return fish, (rng or random).randint(*rules['fish'][fish]['size'])
+        roll -= weight
+    raise ValueError('稀有鱼类别权重无效')
 
 
 def _start(activities: list[dict], now: int) -> int | None:
@@ -225,7 +246,7 @@ def _transfer(user: dict, state: dict, command: int, request: dict, now: int) ->
     raise ValueError('赠鱼不存在或已收取')
 
 
-def fishing_request(user: dict, command: int, request: dict) -> tuple[dict, list]:
+def fishing_request(user: dict, command: int, request: dict, rng=None) -> tuple[dict, list]:
     """结算、兑换、赠送和领奖共用副本事务，积分与可花费余额分别维护。"""
     now = int(time.time())
     start = _start(build_available_activities(), now)
@@ -246,8 +267,7 @@ def fishing_request(user: dict, command: int, request: dict) -> tuple[dict, list
         state['score'] += points
         result.update(result_score=points, fish_info=[])
         for _ in range(catches):
-            fish = random.choice(tuple(rules['fish']))
-            length = random.randint(*rules['fish'][fish]['size'])
+            fish, length = _draw_fish(rng)
             result['fish_info'].append(_add(state, fish, 1, length))
         if not points:
             return result, []
@@ -285,7 +305,7 @@ def fishing_request(user: dict, command: int, request: dict) -> tuple[dict, list
         if not cfg or now < start + cfg['open_time'] or not 0 < count <= 2_000_000_000 // cfg['price']:
             raise ValueError('兑换数量或开售时间无效')
         spend_items(user, [{'id': _COIN, 'num': cfg['price'] * count}])
-        result['info'] = [_add(state, fish, count, random.randint(*cfg['size']))]
+        result['info'] = [_add(state, fish, count, (rng or random).randint(*cfg['size']))]
     else:
         raise ValueError('未知渔获操作')
     return result, inventory_pushes(user)

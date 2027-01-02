@@ -10,7 +10,7 @@ from .resident_points import point_reward_history, point_reward_index
 
 @lru_cache(maxsize=1)
 def historical_challenge_catalog() -> list[dict]:
-    """保留两类入口差异, 第三期逆限仅登记配置而不推断评分."""
+    """保留两类入口差异及三期逆限难度、权重和前置配置."""
     return read_client_data('''(function()
         local activities=require('ActivityCfg');local result={}
         for _,name in ipairs({'ActivityQuickTrainingCfg','ActivityLimitCalculationCfg'}) do
@@ -23,7 +23,7 @@ def historical_challenge_catalog() -> list[dict]:
                     stage=row.stage_id,dest=quick and 0 or row.activity_id,
                     previous=row.pre_activity_id or 0,weight=row.reward_point or 0,
                     monsters=row.monster_id_list or setmetatable({},{json_array=true}),
-                    supported=quick or parent==71281 or parent==131281}
+                    supported=quick or parent==71281 or parent==131281 or parent==231281}
             end
         end
         return result

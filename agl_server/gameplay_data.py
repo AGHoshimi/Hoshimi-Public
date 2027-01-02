@@ -275,7 +275,7 @@ def battle_progress_pushes(user: dict, stage_type: int) -> list[tuple]:
         data = historical_challenge_pushes(user, build_available_activities(), stage_type)
         data += training_battle_pushes(user) + assignment_pushes(user)
         return [(cmd, encode_message(cmd, values), 0, 0.0) for cmd, values in data]
-    if stage_type in (30, 49, 50):
+    if stage_type in (30, 49, 50, 51):
         from .historical_pt import historical_pt_pushes
         data = historical_pt_pushes(user, build_available_activities(), stage_type)
         data += training_battle_pushes(user) + assignment_pushes(user)

@@ -12,6 +12,7 @@ from .server_clock import business_day
 
 _FIELDS = ('difficulty', 'challenge_state', 'max_extremely_dodge_times', 'shortest_battle_clear_time',
            'max_score', 'least_injure_num', 'least_hit_num')
+_SOLO_ANCHOR_DAY = 4
 
 
 @lru_cache(maxsize=1)
@@ -45,32 +46,32 @@ def solo_heart_catalog() -> tuple[dict, dict]:
             {row['id']: row for row in rules['rewards']})
 
 
+def _solo_cycle(now: int, activities: list[dict] | None = None) -> tuple[int, int]:
+    """按本地周一起算十四天周期, 逐期轮换配置条目并区分挑战和领奖阶段."""
+    day = max(0, business_day(now) - _SOLO_ANCHOR_DAY)
+    editions = list(solo_heart_catalog()[0])
+    if activities is not None:
+        opened = {row['activity_id'] for row in activities if row.get('template') == 270}
+        editions = [edition for edition in editions if edition in opened]
+    if not editions:
+        raise ValueError('单人心象梦魇没有可用期次')
+    edition = editions[(day // 14) % len(editions)]
+    return edition, 0 if day % 14 < 7 else 1
+
+
 def _page(user: dict, activities: list[dict]) -> dict | None:
-    """只读恢复当前期次, 缺档仅在唯一且起止时间明确的排期投影空页."""
+    """只读投影本地周期当前期次, 缺档在对应活动已启用时投影空页."""
     now = int(time.time())
-    opened = [row for row in activities if row['template'] == 270 and row.get('state', 1) == 1
-              and row.get('start_time', 0) <= now < row.get('stop_time', now + 1)]
-    if not opened:
-        return None
-    state = user.get('solo_heart_demon')
-    if 'solo_heart_demon' not in user and len(opened) == 1:
-        row = opened[0]
-        if row.get('start_time', 0) > 0 and 'stop_time' in row:
-            state = dict(open_edition=row['activity_id'], challenge_stage=0, info_list=[], obtained_reward_list=[])
-    if not isinstance(state, dict):
-        return None
-    edition, phase = state.get('open_edition'), state.get('challenge_stage')
-    if type(edition) is not int or type(phase) is not int or phase not in (0, 1):
-        return None
-    current = next((row for row in opened if row['activity_id'] == edition), None)
+    edition, phase = _solo_cycle(now, activities)
+    current = next((row for row in activities if row['activity_id'] == edition
+                    and row['template'] == 270 and row.get('state', 1) == 1), None)
     if not current:
         return None
-    if current.get('start_time', 0) > 0 and 'stop_time' in current:
-        days = business_day(now) - business_day(current['start_time'])
-        if days >= 14:
-            return None
-        if days >= 7:
-            phase = 1
+    state = user.get('solo_heart_demon')
+    period = max(0, business_day(now) - _SOLO_ANCHOR_DAY) // 14
+    if (not isinstance(state, dict) or state.get('open_edition') != edition
+            or state.get('cycle_period', period) != period):
+        return dict(open_edition=edition, challenge_stage=phase, info_list=[], obtained_reward_list=[])
     games, rewards = solo_heart_catalog()
     history, rows = state.get('obtained_reward_list'), state.get('info_list')
     if (edition not in games or not isinstance(rows, list) or not isinstance(history, list)
@@ -87,6 +88,16 @@ def _page(user: dict, activities: list[dict]) -> dict | None:
         seen.add(level)
         info.append({k: row[k] for k in _FIELDS})
     return dict(open_edition=edition, challenge_stage=phase, info_list=info, obtained_reward_list=history)
+
+
+def _store_page(user: dict, page: dict) -> None:
+    """写入时固定当前周期, 同期保留用于排行的最佳局统计."""
+    period = max(0, business_day(int(time.time())) - _SOLO_ANCHOR_DAY) // 14
+    state = user.get('solo_heart_demon')
+    if (not isinstance(state, dict) or state.get('open_edition') != page['open_edition']
+            or state.get('cycle_period', period) != period):
+        state = user['solo_heart_demon'] = page
+    state.update(cycle_period=period, challenge_stage=page['challenge_stage'])
 
 
 def solo_heart_pushes(user: dict, activities: list[dict]) -> list[tuple]:
@@ -108,7 +119,7 @@ def check_solo_heart_battle(user: dict, common: dict, stage: int) -> int:
         if dest == stage:
             if len(team) != 1 or difficulty == 3 and team[0].kind != 2:
                 raise ValueError('单人心象梦魇出战队伍无效')
-            user.setdefault('solo_heart_demon', page)
+            _store_page(user, page)
             return difficulty
     raise ValueError('单人心象梦魇关卡不属于本期')
 
@@ -181,6 +192,7 @@ def solo_heart_request(user: dict, command: int, request: dict) -> tuple[dict, l
         if not tier or key in history or not _earned(page['info_list'], tier):
             raise ValueError('单人心象梦魇奖励无效、未达成或已领取')
         items.extend(dict(id=item, num=num) for item, num in tier['items'])
+    _store_page(user, page)
     gains = give_items(user, items)
     history.extend(ids)
     return dict(result=0, reward_list=gains), inventory_pushes(user)

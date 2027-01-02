@@ -1,6 +1,7 @@
 """偶像训练、PVE与本机玩家挑战、回放和任务等级奖励。"""
 
 from copy import deepcopy
+import random
 import time
 
 from .backhome_catalog import archive_id, backhome_catalog, home_config, home_hero
@@ -206,7 +207,7 @@ def finish_idol_battle(user: dict, request: dict) -> dict:
 
 
 def rank_reward(user: dict, request: dict) -> dict:
-    """偶像阶段奖励按实际配置付费、自选数量、可选道具和领取事实校验。"""
+    """按配置区分随机与自选档位, 校验资格后扣费并返回实际奖励."""
     state = backhome_state(user)['idol']
     cfg = home_config('IdolTraineeRewardRankCfg', request['id'])
     if cfg['id'] in state['get_id_list']:
@@ -214,6 +215,12 @@ def rank_reward(user: dict, request: dict) -> dict:
     if cfg['id'] > 1 and cfg['id'] - 1 not in state['get_id_list']:
         raise ValueError('偶像阶段前置奖励尚未领取')
     rows = request['select_list']
+    if cfg['type'] == 1:
+        if rows or not cfg['reward']:
+            raise ValueError('偶像随机奖励参数无效')
+        rows = [{'id': random.choice(cfg['reward']), 'num': 1} for _ in range(cfg['num'])]
+    elif cfg['type'] != 2:
+        raise ValueError('偶像奖励类型无效')
     if not rows or any(r['id'] not in cfg['reward'] or r['num'] <= 0 for r in rows) or sum(r['num'] for r in rows) != cfg['num']:
         raise ValueError('偶像自选奖励或数量无效')
     spend_items(user, item_cost([cfg['item_id']]))

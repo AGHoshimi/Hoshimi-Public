@@ -83,7 +83,7 @@ def reforge_pushes(user: dict, activities: list) -> list:
 
 
 def _team(command: int, req: dict, info: dict) -> None:
-    """单支队伍至多出战一次, 调队时撤下原波次, 重置退还已支付升级费."""
+    """单支队伍至多出战一次, 仅允许调入空波次, 重置退还已支付升级费."""
     key = req['team_id']
     team = next((t for t in info['team_list'] if t['team_id'] == key), None)
     waves = info['wave_list']
@@ -91,8 +91,8 @@ def _team(command: int, req: dict, info: dict) -> None:
         raise ValueError('队伍不存在或已进入战斗阶段')
     if command == 84006:
         target = next((w for w in waves if w['wave_id'] == req['wave_id']), None)
-        if not target or target['team'] == key:
-            raise ValueError('波次无效或已编入该队伍')
+        if not target or target['team']:
+            raise ValueError('目标波次无效或已被占用')
         for wave in waves:
             if wave['team'] == key:
                 wave['team'] = 0
@@ -111,7 +111,7 @@ def _team(command: int, req: dict, info: dict) -> None:
 
 
 def _skill(command: int, key: int, info: dict, level: dict, unlocked: list) -> None:
-    """区分免费和已购技能, 主动技能按槽替换, 仅允许出售未消耗的已购技能."""
+    """区分免费和已购技能, 主动技能按槽替换, 有限次数已用技能不可出售."""
     skill = _catalog()['skills'].get(key)
     if not skill or key in level.get('ban', ()) or skill['locked'] and key not in unlocked:
         raise ValueError('技能未开放')
@@ -140,7 +140,7 @@ def _skill(command: int, key: int, info: dict, level: dict, unlocked: list) -> N
         else:
             passive.append(key)
         return
-    if command == 84018 and owned and not free and not owned['use_times']:
+    if command == 84018 and owned and not free and (skill['count'] < 0 or not owned['use_times']):
         info['skill_list'].remove(owned)
         info['gold'] += skill['cost']
     elif command != 84016 or not selected:
@@ -201,19 +201,19 @@ def reforge_request(user: dict, command: int, req: dict) -> tuple:
     current = state.get('current', {})
     info = current.get('save_stage_info', {})
     level = _catalog()['levels'][stage]
-    # 使用请求副本中的局面版本, 拒绝放弃重开或改配后收到的旧战报.
-    state['revision'] = state.get('revision', 0) + 1
     if command == 84004:
         info = dict(stage_id=stage, gold=page['gold'], skill_list=[],
                     wave_list=[dict(wave_id=k, team=0, is_pass=0) for k in level['waves']],
                     team_list=[dict(team_id=k, level=1) for k in level['teams']],
                     select_active_skill_list=[], select_passive_skill_list=[])
         state['current'] = dict(chapter_id=chapter, save_stage_info=info)
+        state['revision'] = state.get('revision', 0) + 1
         return {'result': 0}, [], []
     if chapter != current.get('chapter_id') or stage != info.get('stage_id'):
         raise ValueError('当前关卡不匹配')
     if command == 84020:
         del state['current']
+        state['revision'] = state.get('revision', 0) + 1
         return {'result': 0}, [], []
     if command == 84022:
         if ([row['wave_id'] for row in info['wave_list']] != level['waves']
@@ -238,6 +238,7 @@ def reforge_request(user: dict, command: int, req: dict) -> tuple:
         else:
             finished.append(result)
         del state['current']
+        state['revision'] = state.get('revision', 0) + 1
         return {'result': 0, 'stage_info': result}, [], []
     if all(row['is_pass'] for row in info['wave_list']):
         raise ValueError('危机预演已完成全部波次')
@@ -247,6 +248,8 @@ def reforge_request(user: dict, command: int, req: dict) -> tuple:
         _skill(command, req['skill_id'], info, level, page['skill'])
     else:
         raise ValueError('未知危机预演请求')
+    # 使用请求副本中的局面版本, 拒绝放弃重开或改配后收到的旧战报.
+    state['revision'] = state.get('revision', 0) + 1
     return {'result': 0}, [(84027, current)], []
 
 

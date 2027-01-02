@@ -1,10 +1,8 @@
 """新版回归周期与旧版签到, 礼包, 扭蛋和 BP 领奖."""
 
-from datetime import date
 from functools import lru_cache
 import time
 
-from .activity_data import build_available_activities
 from .battle_rewards import spend_items
 from .gameplay_protocol import read_client_data
 from .item_catalog import give_items
@@ -264,63 +262,88 @@ def regression_tasks(version: int) -> list[dict]:
 
 
 def initialize_regression(user):
-    """恢复旧版登录日，并在普通签到覆盖上次进服日前判定新版回归。"""
+    """只刷新已有回归记录, 不再根据登录间隔或签到日期自动生成资格."""
     now = int(time.time())
     legacy = legacy_regression_state(user, now)
     if legacy:
         refresh_legacy_regression(*legacy, now)
     state = user.get('regression')
+    if (not isinstance(state, dict) or type(state.get('end_timestamps')) is not int
+            or now >= state['end_timestamps']):
+        return
+    last_day = state.get('last_day')
+    if type(last_day) is not int:
+        return
     today = business_day(now)
-    if state and now < state['end_timestamps']:
-        if today > state['last_day']:
-            state['last_day'] = today
-            state['sign_days'] = min(state['sign_days'] + 1, len(regression_catalog()['signs']))
-        return
-    previous = user.get('sign', {}).get('login_date')
-    if not previous:
-        return
-    try:
-        last = date.fromisoformat(previous)
-    except (TypeError, ValueError):
-        return
-    left = today - (last - date(1970, 1, 1)).days
-    if left <= 0:
-        return
-    catalog = regression_catalog()
-    first, repeat, duration = catalog['trigger']
-    level = user.get('level', 0)
-    if level < catalog['level'] or left < (repeat if state else first):
-        return
-    opened = {row['activity_id'] for row in build_available_activities() if row['state'] == 1}
-    version = max((row['id'] for row in catalog['versions'] if row['activity'] in opened), default=0)
-    if version:
-        saved = user.get('tasks', {})
-        for task in regression_tasks(version):
-            saved.pop(str(task['id']), None)
-        if state and state['return_vs_id'] != version:
-            for task in regression_tasks(state['return_vs_id']):
-                saved.pop(str(task['id']), None)
-        user['regression'] = {
-            'end_timestamps': (today + duration) * 86400 - (8 - refresh_hour()) * 3600,
-            'return_vs_id': version, 'return_level': level, 'left_day': left,
-            'last_day': today, 'sign_days': 1, 'received_sign_list': [], 'pic_sign': True,
-        }
+    if today > last_day:
+        state['last_day'] = today
+        state['sign_days'] = min(state.get('sign_days', 0) + 1, len(regression_catalog()['signs']))
 
 
 def active_regression(user, now=None):
-    """过期周期留作再次回归的依据，不能继续领取。"""
+    """只承认结构有效且尚未过期的 GM 发放资格, 过期记录留作审计."""
     state = user.get('regression')
-    if state and (int(time.time()) if now is None else now) < state['end_timestamps']:
+    current = int(time.time()) if now is None else now
+    if (isinstance(state, dict) and type(state.get('end_timestamps')) is int
+            and current < state['end_timestamps']):
         return state
 
 
+def grant_regression_qualification(user: dict, version_id: int, find_time: int,
+                                   operator: str, source: str = 'gm', now: int | None = None) -> dict:
+    """GM 写入旧版回归资格和非负找回次数, 并保存可核验的发放审计记录."""
+    now = int(time.time()) if now is None else now
+    if type(version_id) is not int or version_id not in {
+            row['id'] for row in regression_catalog()['versions']}:
+        raise ValueError('回归版本无效')
+    if type(find_time) is not int or not 0 <= find_time <= 0xffffffff:
+        raise ValueError('回归找回次数必须是非负整数')
+    if not isinstance(operator, str) or not operator.strip():
+        raise ValueError('回归发放操作人无效')
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError('回归发放来源无效')
+    level = user.get('level', 0)
+    if type(level) is not int or level < 0:
+        level = 0
+    audit_rows = user.setdefault('regression_grant_audit', [])
+    if not isinstance(audit_rows, list):
+        raise ValueError('回归发放审计记录无效')
+    day = business_day(now)
+    duration = regression_catalog()['trigger'][2]
+    state = {
+        'end_timestamps': (day + duration) * 86400 - (8 - refresh_hour()) * 3600,
+        'return_vs_id': version_id,
+        'return_level': level,
+        'left_day': duration,
+        'last_day': day,
+        'sign_days': 1,
+        'received_sign_list': [],
+        'pic_sign': True,
+        'find_time': find_time,
+    }
+    user['regression'] = state
+    record = {
+        'time': now,
+        'uid': user.get('uid'),
+        'version_id': version_id,
+        'find_time': find_time,
+        'operator': operator.strip(),
+        'source': source.strip(),
+    }
+    audit_rows.append(record)
+    return dict(record)
+
+
 def advance_regression_tasks(user, condition, amount, parameter):
-    """仅累计当期发生的事件，无参数条件匹配同类事件，已领取任务不再写入。"""
+    """累计当期事件, 但找回任务 60401 只由 GM 写入的次数驱动, 不自动完成."""
     state = active_regression(user)
     if not state or amount <= 0:
         return False
+    retrieve_id = regression_catalog()['retrieve'][0]
     changed = False
     for task in regression_tasks(state['return_vs_id']):
+        if task['id'] == retrieve_id:
+            continue
         params = task['additional_parameter']
         if task['condition'] != condition or (params and params[0] not in (0, parameter)):
             continue
@@ -347,6 +370,10 @@ def modern_regression_pushes(user):
 
 def retrieve_regression_items(user, state):
     """按回归时的等级向下取档，整批发放日常和挑战物资后消耗一次资格。"""
+    now = int(time.time())
+    if (not isinstance(state, dict) or type(state.get('end_timestamps')) is not int
+            or now >= state['end_timestamps']):
+        raise ValueError('回归资格无效或已过期')
     remaining = state.get('find_time', 0)
     if type(remaining) is not int or remaining <= 0:
         raise ValueError('剩余找回次数不足')
